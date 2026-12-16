@@ -64,7 +64,7 @@ const GpuMLP = struct {
     }
 
     fn forward(self: *GpuMLP, x: gpu.Var) gpu.Var {
-        return x.layer(&self.fc1).relu().layer(&self.fc2);
+        return x.linearRelu(&self.fc1).layer(&self.fc2);
     }
 };
 

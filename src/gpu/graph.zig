@@ -127,6 +127,13 @@ pub const GpuVar = struct {
         return self.g.wrap(self.g.linearOp(self.id, w.id, b.id));
     }
 
+    /// Triple-fused `ReLU(x @ W + b)` in ONE single Vulkan GEMM kernel dispatch (zero extra VRAM passes or barriers!).
+    pub fn linearRelu(self: GpuVar, l: *GpuLinear) GpuVar {
+        const w = self.g.param(&l.w);
+        const b = self.g.param(&l.b);
+        return self.g.wrap(self.g.linearReluOp(self.id, w.id, b.id));
+    }
+
     pub fn matmul(self: GpuVar, other: GpuVar) GpuVar {
         return self.g.wrap(self.g.matmul(self.id, other.id));
     }
@@ -199,6 +206,7 @@ const GpuOp = union(enum) {
     leaf,
     matmul: struct { a: GpuNodeId, b: GpuNodeId },
     linear: struct { x: GpuNodeId, w: GpuNodeId, b: GpuNodeId },
+    linear_relu: struct { x: GpuNodeId, w: GpuNodeId, b: GpuNodeId },
     add_bias: struct { x: GpuNodeId, bias: GpuNodeId },
     add: struct { a: GpuNodeId, b: GpuNodeId },
     relu: GpuNodeId,
@@ -386,7 +394,7 @@ pub const GpuGraph = struct {
         return id;
     }
 
-    /// Fused Linear op (`x @ w + b`) as a single autograd node (saves 1 grad buffer, 1 zero_buf, and 2 GPU barriers per layer).
+    /// Fused Linear op (`x @ w + b`) in ONE single Vulkan GEMM dispatch via epilogue fusion (zero `add_bias` pass or barrier!).
     pub fn linearOp(self: *GpuGraph, x_id: GpuNodeId, w_id: GpuNodeId, b_id: GpuNodeId) !GpuNodeId {
         if (self.err) |e| return e;
         const x = self.nodes.items[x_id];
@@ -395,9 +403,21 @@ pub const GpuGraph = struct {
         const req = x.requires_grad or w.requires_grad or b.requires_grad;
         const id = try self.allocNode(x.rows, w.cols, req, .{ .linear = .{ .x = x_id, .w = w_id, .b = b_id } });
         const out = self.nodes.items[id];
-        try self.vk.cmdGemm(out.data, x.data, w.data, x.rows, w.cols, x.cols, x.cols, 1, w.cols, 1, w.cols, false, x.data_off, w.data_off, 0);
+        try self.vk.cmdGemmFused(out.data, x.data, w.data, b.data, x.rows, w.cols, x.cols, x.cols, 1, w.cols, 1, w.cols, false, x.data_off, w.data_off, 0, .bias);
         self.vk.barrier();
-        try self.vk.cmdDlOp(.add_bias, out.data, b.data, out.data, x.rows, w.cols, 0, 0.0);
+        return id;
+    }
+
+    /// Triple-fused `ReLU(x @ w + b)` in ONE single Vulkan GEMM dispatch!
+    pub fn linearReluOp(self: *GpuGraph, x_id: GpuNodeId, w_id: GpuNodeId, b_id: GpuNodeId) !GpuNodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const w = self.nodes.items[w_id];
+        const b = self.nodes.items[b_id];
+        const req = x.requires_grad or w.requires_grad or b.requires_grad;
+        const id = try self.allocNode(x.rows, w.cols, req, .{ .linear_relu = .{ .x = x_id, .w = w_id, .b = b_id } });
+        const out = self.nodes.items[id];
+        try self.vk.cmdGemmFused(out.data, x.data, w.data, b.data, x.rows, w.cols, x.cols, x.cols, 1, w.cols, 1, w.cols, false, x.data_off, w.data_off, 0, .bias_relu);
         self.vk.barrier();
         return id;
     }
@@ -775,6 +795,24 @@ pub const GpuGraph = struct {
                     }
                     if (x.requires_grad or w.requires_grad or b.requires_grad) self.vk.barrier();
                 },
+                .linear_relu => |op| {
+                    const x = nodes[op.x];
+                    const w = nodes[op.w];
+                    const b = nodes[op.b];
+                    // Zero-allocation in-place ReLU gradient mask directly on node.grad!
+                    try self.vk.cmdDlOp(.relu_mask_inplace, node.data, node.data, node.grad, node.rows, node.cols, 0, 0.0);
+                    self.vk.barrier();
+                    if (x.requires_grad) {
+                        try self.vk.cmdGemm(x.grad, node.grad, w.data, x.rows, x.cols, w.cols, w.cols, 1, 1, w.cols, x.cols, true, 0, w.data_off, 0);
+                    }
+                    if (w.requires_grad) {
+                        try self.vk.cmdGemm(w.grad, x.data, node.grad, x.cols, w.cols, x.rows, 1, x.cols, w.cols, 1, w.cols, true, x.data_off, 0, 0);
+                    }
+                    if (b.requires_grad) {
+                        try self.vk.cmdDlOp(.bias_grad_accum, node.grad, node.grad, b.grad, node.rows, node.cols, 0, 0.0);
+                    }
+                    if (x.requires_grad or w.requires_grad or b.requires_grad) self.vk.barrier();
+                },
                 .matmul => |op| {
                     const a = nodes[op.a];
                     const b = nodes[op.b];
@@ -1018,6 +1056,10 @@ pub const GpuLinear = struct {
 
     pub fn forward(self: *GpuLinear, x: GpuVar) GpuVar {
         return x.linear(self);
+    }
+
+    pub fn forwardRelu(self: *GpuLinear, x: GpuVar) GpuVar {
+        return x.linearRelu(self);
     }
 
     pub fn call(self: *GpuLinear, x: GpuVar) GpuVar {

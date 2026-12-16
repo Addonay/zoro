@@ -32,6 +32,13 @@ pub const DlOp = enum(u32) {
     mse_grad = 15,
     add_accum = 16,
     add_fwd = 17,
+    relu_mask_inplace = 18,
+};
+
+pub const GemmEpilogue = enum(u32) {
+    none = 0,
+    bias = 1,
+    bias_relu = 2,
 };
 
 pub const GemmPush = extern struct {
@@ -47,6 +54,7 @@ pub const GemmPush = extern struct {
     a_off: u32 = 0,
     b_off: u32 = 0,
     c_off: u32 = 0,
+    epilogue: u32 = 0,
 };
 
 pub const ElemPush = extern struct {

@@ -35,7 +35,7 @@ pub fn main(init: std.process.Init) !void {
         zoro.core.gemm.gemm(f32, c_cpu, a, b, ctx.poolPtr());
         const cpu_ms = @as(f64, @floatFromInt(t0.untilNow(init.io, .awake).toNanoseconds())) / 1e6;
 
-        // Resident GPU buffers (pure Vulkan SPIR-V compute speed)
+        // Resident GPU buffers (pure Vulkan SPIR-V FP32 & packed FP16 compute speed)
         var ga = try vk.allocBuffer(n * n);
         defer vk.freeBuffer(&ga);
         var gb = try vk.allocBuffer(n * n);
@@ -45,8 +45,16 @@ pub fn main(init: std.process.Init) !void {
         ga.upload(a.data);
         gb.upload(b.data);
 
-        // Warmup once
+        var ga16 = try vk.allocBufferBytes(n * n * @sizeOf(f16), .compute);
+        defer vk.freeBuffer(&ga16);
+        var gb16 = try vk.allocBufferBytes(n * n * @sizeOf(f16), .compute);
+        defer vk.freeBuffer(&gb16);
+        ga16.uploadF16FromF32(a.data);
+        gb16.uploadF16FromF32(b.data);
+
+        // Warmup
         try vk.gemmDevice(gc, ga, gb, n, n, n, n, 1, n, 1, n, false);
+        try vk.gemmF16Device(gc, ga16, gb16, n, n, n, n, 1, n, 1, n, false);
 
         const iters: usize = if (n <= 512) 5 else 3;
         const tg0 = std.Io.Clock.awake.now(init.io);
@@ -59,10 +67,16 @@ pub fn main(init: std.process.Init) !void {
         var max_err: f32 = 0;
         for (c_cpu.data, c_gpu.data) |x, y| max_err = @max(max_err, @abs(x - y));
 
+        const tf0 = std.Io.Clock.awake.now(init.io);
+        for (0..iters) |_| {
+            try vk.gemmF16Device(gc, ga16, gb16, n, n, n, n, 1, n, 1, n, false);
+        }
+        const f16_ms = (@as(f64, @floatFromInt(tf0.untilNow(init.io, .awake).toNanoseconds())) / 1e6) / @as(f64, @floatFromInt(iters));
+
         const gflops_total = 2.0 * @as(f64, @floatFromInt(n * n * n)) / 1e9;
         try out.print(
-            "{d:4}x{d:<4} GEMM | CPU ({d}T BLIS): {d:6.2}ms ({d:5.1} GF/s) | GPU (Vulkan): {d:6.2}ms ({d:5.1} GF/s) | max_err={e:.1}\n",
-            .{ n, n, ctx.threadCount(), cpu_ms, gflops_total / (cpu_ms / 1e3), gpu_ms, gflops_total / (gpu_ms / 1e3), max_err },
+            "{d:4}x{d:<4} GEMM | CPU ({d}T BLIS): {d:5.2}ms ({d:5.1} GF/s) | GPU FP32: {d:5.2}ms ({d:5.1} GF/s) | GPU FP16: {d:5.2}ms ({d:5.1} GF/s) | err={e:.1}\n",
+            .{ n, n, ctx.threadCount(), cpu_ms, gflops_total / (cpu_ms / 1e3), gpu_ms, gflops_total / (gpu_ms / 1e3), f16_ms, gflops_total / (f16_ms / 1e3), max_err },
         );
         try out.flush();
     }

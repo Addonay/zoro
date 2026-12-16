@@ -164,6 +164,11 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = 256, .y = 1, .z = 1 } }) vo
             if (tid >= total) return;
             buf_c.data[tid] = buf_a.data[tid] + buf_b.data[tid];
         },
+        // 18: relu_mask_inplace (C[tid] = (A[tid] > 0) ? C[tid] : 0)
+        18 => {
+            if (tid >= total) return;
+            if (buf_a.data[tid] <= 0.0) buf_c.data[tid] = 0.0;
+        },
         else => {},
     }
 }

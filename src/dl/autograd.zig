@@ -2,6 +2,7 @@ const std = @import("std");
 const Mat = @import("../core/tensor.zig").Tensor(f32);
 const max_rank = @import("../core/tensor.zig").max_rank;
 const gemm = @import("../core/gemm.zig");
+const winograd = @import("../core/winograd.zig");
 const ops = @import("../core/ops.zig");
 const SpinPool = @import("../core/pool.zig").SpinPool;
 const Context = @import("../context.zig").Context;
@@ -1012,6 +1013,16 @@ pub const Tape = struct {
 
         const out_h = (h + 2 * padding - kh) / stride + 1;
         const out_w = (w_in + 2 * padding - kw) / stride + 1;
+        const req = x.requires_grad or w.requires_grad or (if (bias_id) |bid| self.nodes.items[bid].requires_grad else false);
+
+        // Winograd F(2x2, 3x3) fast path (2.25x fewer FLOPs!) for inference stride-1 3x3 convolutions
+        if (!req and kh == 3 and kw == 3 and stride == 1 and out_h >= 4 and out_w >= 4 and c_in * c_out >= 16) {
+            const id = try self.allocNode(&.{ n, c_out, out_h, out_w }, false, .leaf);
+            const b_data = if (bias_id) |bid| self.nodes.items[bid].data.data else null;
+            try winograd.conv2d3x3(self.arena.allocator(), self.nodes.items[id].data, x.data, w.data, b_data, padding, self.pool);
+            return id;
+        }
+
         const col_k = c_in * kh * kw;
         const spatial = out_h * out_w;
 
@@ -1041,7 +1052,6 @@ pub const Tape = struct {
         const w_2d = w.data.reshape(&.{ c_out, col_k });
         self.dispatchGemm(gemm_out, cols, w_2d.transpose2d(), false);
 
-        const req = x.requires_grad or w.requires_grad or (if (bias_id) |bid| self.nodes.items[bid].requires_grad else false);
         const id = try self.allocNode(&.{ n, c_out, out_h, out_w }, req, .{
             .conv2d = .{ .x = x_id, .weight = weight_id, .bias = bias_id, .cols = cols, .kh = kh, .kw = kw, .stride = stride, .padding = padding },
         });

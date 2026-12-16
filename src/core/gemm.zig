@@ -19,7 +19,8 @@ pub fn gemmAccum(comptime T: type, dest: Tensor(T), a: Tensor(T), b: Tensor(T), 
 }
 
 /// Batched N-D matrix multiply for 2D, 3D (`[B, M, K] @ [B, K, N]`), or 4D (`[B, H, M, K] @ [B, H, K, N]`).
-/// Supports batch-dimension broadcasting when either input has batch dim 1.
+/// Supports batch-dimension broadcasting when either input has batch dim 1, and parallelizes
+/// across `[B]` / `[B * H]` slices on `SpinPool` with zero lock contention!
 pub fn batchedGemm(comptime T: type, comptime accumulate: bool, dest: Tensor(T), a: Tensor(T), b: Tensor(T), pool: ?*SpinPool) void {
     std.debug.assert(dest.rank == a.rank and a.rank == b.rank and dest.rank >= 2 and dest.rank <= 4);
     if (dest.rank == 2) {
@@ -34,6 +35,27 @@ pub fn batchedGemm(comptime T: type, comptime accumulate: bool, dest: Tensor(T),
 
     if (dest.rank == 3) {
         const batches = dest.shape[0];
+        if (pool) |p| {
+            if (p.num_workers > 0 and batches >= 2 and batches * m * n * k >= 65_536) {
+                const Ctx = struct { dest: Tensor(T), a: Tensor(T), b: Tensor(T), m: usize, n: usize, k: usize };
+                const ctx = Ctx{ .dest = dest, .a = a, .b = b, .m = m, .n = n, .k = k };
+                const worker = struct {
+                    fn run(raw: *const anyopaque, start: usize, end: usize) void {
+                        const c: *const Ctx = @ptrCast(@alignCast(raw));
+                        for (start..end) |bi| {
+                            const a_bi = if (c.a.shape[0] == 1) 0 else bi;
+                            const b_bi = if (c.b.shape[0] == 1) 0 else bi;
+                            const d_2d = slice2dAt(T, c.dest, bi * c.dest.strides[0], c.m, c.n, c.dest.strides[1], c.dest.strides[2]);
+                            const a_2d = slice2dAt(T, c.a, a_bi * c.a.strides[0], c.m, c.k, c.a.strides[1], c.a.strides[2]);
+                            const b_2d = slice2dAt(T, c.b, b_bi * c.b.strides[0], c.k, c.n, c.b.strides[1], c.b.strides[2]);
+                            gemmImpl(T, accumulate, d_2d, a_2d, b_2d, null);
+                        }
+                    }
+                }.run;
+                p.parallelFor(batches, 1, &ctx, worker);
+                return;
+            }
+        }
         for (0..batches) |bi| {
             const a_bi = if (a.shape[0] == 1) 0 else bi;
             const b_bi = if (b.shape[0] == 1) 0 else bi;
@@ -46,10 +68,39 @@ pub fn batchedGemm(comptime T: type, comptime accumulate: bool, dest: Tensor(T),
     }
 
     // Rank 4: [B, H, M, K] @ [B, H, K, N]
-    for (0..dest.shape[0]) |bi| {
+    const b_dim = dest.shape[0];
+    const h_dim = dest.shape[1];
+    const total_slices = b_dim * h_dim;
+    if (pool) |p| {
+        if (p.num_workers > 0 and total_slices >= 2 and total_slices * m * n * k >= 65_536) {
+            const Ctx = struct { dest: Tensor(T), a: Tensor(T), b: Tensor(T), h_dim: usize, m: usize, n: usize, k: usize };
+            const ctx = Ctx{ .dest = dest, .a = a, .b = b, .h_dim = h_dim, .m = m, .n = n, .k = k };
+            const worker = struct {
+                fn run(raw: *const anyopaque, start: usize, end: usize) void {
+                    const c: *const Ctx = @ptrCast(@alignCast(raw));
+                    for (start..end) |flat| {
+                        const bi = flat / c.h_dim;
+                        const hi = flat % c.h_dim;
+                        const a_bi = if (c.a.shape[0] == 1) 0 else bi;
+                        const b_bi = if (c.b.shape[0] == 1) 0 else bi;
+                        const a_hi = if (c.a.shape[1] == 1) 0 else hi;
+                        const b_hi = if (c.b.shape[1] == 1) 0 else hi;
+                        const d_2d = slice2dAt(T, c.dest, bi * c.dest.strides[0] + hi * c.dest.strides[1], c.m, c.n, c.dest.strides[2], c.dest.strides[3]);
+                        const a_2d = slice2dAt(T, c.a, a_bi * c.a.strides[0] + a_hi * c.a.strides[1], c.m, c.k, c.a.strides[2], c.a.strides[3]);
+                        const b_2d = slice2dAt(T, c.b, b_bi * c.b.strides[0] + b_hi * c.b.strides[1], c.k, c.n, c.b.strides[2], c.b.strides[3]);
+                        gemmImpl(T, accumulate, d_2d, a_2d, b_2d, null);
+                    }
+                }
+            }.run;
+            p.parallelFor(total_slices, 1, &ctx, worker);
+            return;
+        }
+    }
+
+    for (0..b_dim) |bi| {
         const a_bi = if (a.shape[0] == 1) 0 else bi;
         const b_bi = if (b.shape[0] == 1) 0 else bi;
-        for (0..dest.shape[1]) |hi| {
+        for (0..h_dim) |hi| {
             const a_hi = if (a.shape[1] == 1) 0 else hi;
             const b_hi = if (b.shape[1] == 1) 0 else hi;
             const d_2d = slice2dAt(T, dest, bi * dest.strides[0] + hi * dest.strides[1], m, n, dest.strides[2], dest.strides[3]);
@@ -77,15 +128,17 @@ fn BlisConfig(comptime T: type) type {
         pub const NR: usize = 2 * V; // 16 for f32, 8 for f64
         pub const MC: usize = 72; // 12 * MR -> 72 * 256 * 4 = 72 KiB (L2-resident)
         pub const KC: usize = 256; // 256 * 16 * 4 = 16 KiB per B micro-panel (L1-resident)
-        pub const NC: usize = 256; // 16 * NR -> 256 * 256 * 4 = 256 KiB packed B panel
+        pub const NC: usize = 512; // 32 * NR -> 256 * 512 * 4 = 512 KiB packed B panel (L3-resident)
     };
 }
 
-// Thread-local 64-byte aligned A panel buffer (zero heap allocations during matmul)
+// Thread-local 64-byte aligned A & B panel buffers (zero heap allocations and zero lock contention!)
 threadlocal var tl_pack_a_f32: [BlisConfig(f32).MC * BlisConfig(f32).KC]f32 align(64) = undefined;
 threadlocal var tl_pack_a_f64: [BlisConfig(f64).MC * BlisConfig(f64).KC]f64 align(64) = undefined;
+threadlocal var tl_pack_b_f32: [BlisConfig(f32).KC * BlisConfig(f32).NC]f32 align(64) = undefined;
+threadlocal var tl_pack_b_f64: [BlisConfig(f64).KC * BlisConfig(f64).NC]f64 align(64) = undefined;
 
-// Shared aligned B panel buffers per thread or single-writer packed before parallel dispatch
+// Shared aligned B panel buffers packed in parallel across threads before parallel M-tile dispatch
 var shared_pack_b_f32: [BlisConfig(f32).KC * BlisConfig(f32).NC]f32 align(64) = undefined;
 var shared_pack_b_f64: [BlisConfig(f64).KC * BlisConfig(f64).NC]f64 align(64) = undefined;
 var b_pack_mutex: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
@@ -104,7 +157,11 @@ fn getPackA(comptime T: type) []T {
     return if (T == f32) &tl_pack_a_f32 else &tl_pack_a_f64;
 }
 
-fn getPackB(comptime T: type) []T {
+fn getTlPackB(comptime T: type) []T {
+    return if (T == f32) &tl_pack_b_f32 else &tl_pack_b_f64;
+}
+
+fn getSharedPackB(comptime T: type) []T {
     return if (T == f32) &shared_pack_b_f32 else &shared_pack_b_f64;
 }
 
@@ -185,20 +242,42 @@ fn packA(comptime T: type, dst: []T, a: Tensor(T), row0: usize, mc: usize, p0: u
     }
 }
 
-/// Packs a `kc x nc` block of `b` starting at `(p0, j0)` into sequential `NR`-col micro-panels.
-fn packB(comptime T: type, dst: []T, b: Tensor(T), p0: usize, kc: usize, j0: usize, nc: usize) void {
+/// Packs a sub-range `[jr_start, jr_end)` of a `kc x nc` block of `b` into sequential `NR`-col micro-panels.
+/// Fast paths for BOTH row-major `B` (`b_cstr == 1`) AND transposed `B^T` (`b_rstr == 1`)!
+fn packBRange(comptime T: type, dst: []T, b: Tensor(T), p0: usize, kc: usize, j0: usize, nc: usize, jr_start: usize, jr_end: usize) void {
     const NR = BlisConfig(T).NR;
     const b_rstr = b.rowStride();
     const b_cstr = b.colStride();
 
-    var out_idx: usize = 0;
-    var jr: usize = 0;
-    while (jr < nc) : (jr += NR) {
+    var jr: usize = jr_start;
+    var out_idx: usize = (jr_start / NR) * kc * NR;
+    while (jr < jr_end) : (jr += NR) {
         const nr = @min(NR, nc - jr);
         if (nr == NR and b_cstr == 1) {
             for (0..kc) |k| {
                 const src = b.data[(p0 + k) * b_rstr + (j0 + jr) ..];
                 @memcpy(dst[out_idx .. out_idx + NR], src[0..NR]);
+                out_idx += NR;
+            }
+        } else if (nr == NR and b_rstr == 1) {
+            // Transposed B^T: rows along K are contiguous in memory for each column c!
+            var col_ptrs: [NR][*]const T = undefined;
+            inline for (0..NR) |c| {
+                col_ptrs[c] = b.data.ptr + (j0 + jr + c) * b_cstr + p0;
+            }
+            var k: usize = 0;
+            while (k + 4 <= kc) : (k += 4) {
+                inline for (0..4) |dk| {
+                    inline for (0..NR) |c| {
+                        dst[out_idx + c] = col_ptrs[c][k + dk];
+                    }
+                    out_idx += NR;
+                }
+            }
+            while (k < kc) : (k += 1) {
+                inline for (0..NR) |c| {
+                    dst[out_idx + c] = col_ptrs[c][k];
+                }
                 out_idx += NR;
             }
         } else {
@@ -211,6 +290,25 @@ fn packB(comptime T: type, dst: []T, b: Tensor(T), p0: usize, kc: usize, j0: usi
             }
         }
     }
+}
+
+fn packB(comptime T: type, dst: []T, b: Tensor(T), p0: usize, kc: usize, j0: usize, nc: usize, pool: ?*SpinPool) void {
+    const NR = BlisConfig(T).NR;
+    if (pool) |p| {
+        if (p.num_workers > 0 and nc >= 4 * NR and kc * nc >= 16_384) {
+            const Ctx = struct { dst: []T, b: Tensor(T), p0: usize, kc: usize, j0: usize, nc: usize };
+            const ctx = Ctx{ .dst = dst, .b = b, .p0 = p0, .kc = kc, .j0 = j0, .nc = nc };
+            const worker = struct {
+                fn run(raw: *const anyopaque, start: usize, end: usize) void {
+                    const c: *const Ctx = @ptrCast(@alignCast(raw));
+                    packBRange(T, c.dst, c.b, c.p0, c.kc, c.j0, c.nc, start, end);
+                }
+            }.run;
+            p.parallelFor(nc, NR, &ctx, worker);
+            return;
+        }
+    }
+    packBRange(T, dst, b, p0, kc, j0, nc, 0, nc);
 }
 
 /// 6x(2*V) register-accumulating FMA microkernel on packed A (`kc * 6`) and packed B (`kc * 2*V`).
@@ -263,6 +361,8 @@ inline fn microkernel(
     var bp = b_ptr;
     var k: usize = 0;
     while (k + 4 <= kc) : (k += 4) {
+        @prefetch(ap + 8 * MR, .{ .rw = .read, .locality = 3, .cache = .data });
+        @prefetch(bp + 8 * NR, .{ .rw = .read, .locality = 3, .cache = .data });
         inline for (0..4) |_| {
             const b0: Vec = bp[0..V].*;
             const b1: Vec = bp[V .. 2 * V].*;
@@ -432,11 +532,32 @@ fn gemmBlis(
     const n = dest.cols();
     const k_dim = a.cols();
 
+    const use_pool = if (pool) |p| (p.num_workers > 0 and m >= 24 and m * n * k_dim >= 300_000) else false;
+
+    // Single-threaded calls (including parallel batchedGemm workers!) use lock-free thread-local packB!
+    if (!use_pool) {
+        const pack_b = getTlPackB(T);
+        var j0: usize = 0;
+        while (j0 < n) : (j0 += NC) {
+            const nc = @min(NC, n - j0);
+            var p0: usize = 0;
+            while (p0 < k_dim) : (p0 += KC) {
+                const kc = @min(KC, k_dim - p0);
+                const accum_this_k = accumulate or (p0 != 0);
+                packB(T, pack_b, b, p0, kc, j0, nc, null);
+                if (accum_this_k) {
+                    gemmBlisMacroRange(T, true, dest, a, pack_b, j0, nc, p0, kc, 0, m);
+                } else {
+                    gemmBlisMacroRange(T, false, dest, a, pack_b, j0, nc, p0, kc, 0, m);
+                }
+            }
+        }
+        return;
+    }
+
     acquireBPack();
     defer releaseBPack();
-    const pack_b = getPackB(T);
-
-    const use_pool = if (pool) |p| (p.num_workers > 0 and m >= 24 and m * n * k_dim >= 300_000) else false;
+    const pack_b = getSharedPackB(T);
 
     var j0: usize = 0;
     while (j0 < n) : (j0 += NC) {
@@ -448,42 +569,34 @@ fn gemmBlis(
             const first_k = (p0 == 0);
             const accum_this_k = accumulate or !first_k;
 
-            packB(T, pack_b, b, p0, kc, j0, nc);
+            packB(T, pack_b, b, p0, kc, j0, nc, pool);
 
-            if (use_pool) {
-                const Ctx = struct {
-                    dest: Tensor(T),
-                    a: Tensor(T),
-                    pack_b: []const T,
-                    j0: usize,
-                    nc: usize,
-                    p0: usize,
-                    kc: usize,
-                };
-                const ctx = Ctx{ .dest = dest, .a = a, .pack_b = pack_b, .j0 = j0, .nc = nc, .p0 = p0, .kc = kc };
-                if (accum_this_k) {
-                    const worker = struct {
-                        fn run(raw: *const anyopaque, start: usize, end: usize) void {
-                            const c: *const Ctx = @ptrCast(@alignCast(raw));
-                            gemmBlisMacroRange(T, true, c.dest, c.a, c.pack_b, c.j0, c.nc, c.p0, c.kc, start, end);
-                        }
-                    }.run;
-                    pool.?.parallelFor(m, MR, &ctx, worker);
-                } else {
-                    const worker = struct {
-                        fn run(raw: *const anyopaque, start: usize, end: usize) void {
-                            const c: *const Ctx = @ptrCast(@alignCast(raw));
-                            gemmBlisMacroRange(T, false, c.dest, c.a, c.pack_b, c.j0, c.nc, c.p0, c.kc, start, end);
-                        }
-                    }.run;
-                    pool.?.parallelFor(m, MR, &ctx, worker);
-                }
+            const Ctx = struct {
+                dest: Tensor(T),
+                a: Tensor(T),
+                pack_b: []const T,
+                j0: usize,
+                nc: usize,
+                p0: usize,
+                kc: usize,
+            };
+            const ctx = Ctx{ .dest = dest, .a = a, .pack_b = pack_b, .j0 = j0, .nc = nc, .p0 = p0, .kc = kc };
+            if (accum_this_k) {
+                const worker = struct {
+                    fn run(raw: *const anyopaque, start: usize, end: usize) void {
+                        const c: *const Ctx = @ptrCast(@alignCast(raw));
+                        gemmBlisMacroRange(T, true, c.dest, c.a, c.pack_b, c.j0, c.nc, c.p0, c.kc, start, end);
+                    }
+                }.run;
+                pool.?.parallelFor(m, MR, &ctx, worker);
             } else {
-                if (accum_this_k) {
-                    gemmBlisMacroRange(T, true, dest, a, pack_b, j0, nc, p0, kc, 0, m);
-                } else {
-                    gemmBlisMacroRange(T, false, dest, a, pack_b, j0, nc, p0, kc, 0, m);
-                }
+                const worker = struct {
+                    fn run(raw: *const anyopaque, start: usize, end: usize) void {
+                        const c: *const Ctx = @ptrCast(@alignCast(raw));
+                        gemmBlisMacroRange(T, false, c.dest, c.a, c.pack_b, c.j0, c.nc, c.p0, c.kc, start, end);
+                    }
+                }.run;
+                pool.?.parallelFor(m, MR, &ctx, worker);
             }
         }
     }

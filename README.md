@@ -91,42 +91,50 @@ zoro/
 │   ├── context.zig           # Unified Context (allocator, PRNG, SpinPool, VulkanBackend)
 │   ├── core/
 │   │   ├── pool.zig          # Lock-free SpinPool
-│   │   ├── tensor.zig        # Rank 1..6 strided Tensor(T) with broadcasting & permute
-│   │   ├── gemm.zig          # BLIS cache-packed 6x16 FMA GEMM + batched 3D/4D GEMM
+│   │   ├── tensor.zig        # Rank 1..6 strided Tensor(T) (broadcast, permute, narrow, concat, stack, gather, pad)
+│   │   ├── gemm.zig          # BLIS 6x16 FMA GEMM (parallel packB, @prefetch, parallel 3D/4D batchedGemm)
+│   │   ├── winograd.zig      # Winograd F(2x2, 3x3) 2D convolution fast path (2.25x fewer FLOPs)
 │   │   ├── ops.zig           # Vectorized SIMD math & N-D broadcast ops
-│   │   └── quant.zig         # Q8_0 quantized matmul & F16 conversion
+│   │   └── quant.zig         # 4-way SIMD multi-threaded Q8_0 & 4-bit Q4_0 matmul + F16 conversion
 │   ├── ml/
 │   │   ├── metrics.zig       # MSE, RMSE, MAE, R2, accuracy, F1, precision/recall, log-loss
-│   │   ├── preprocessing.zig # StandardScaler, MinMaxScaler, trainTestSplit
-│   │   ├── linear.zig        # LinearRegression (Ridge/OLS), LogisticRegression
+│   │   ├── preprocessing.zig # StandardScaler, MinMaxScaler, OneHotEncoder, PolynomialFeatures, trainTestSplit
+│   │   ├── linear.zig        # LinearRegression (Ridge/OLS), LogisticRegression, Lasso / ElasticNet
+│   │   ├── bayes.zig         # GaussianNB
 │   │   ├── svm.zig           # LinearSVC, RbfSVC
 │   │   ├── neighbors.zig     # KNNClassifier, KNNRegressor
 │   │   ├── tree.zig          # CART DecisionTreeClassifier & DecisionTreeRegressor
 │   │   ├── ensemble.zig      # GBDTRegressor, GBDTClassifier (NaN + hist subtraction), RandomForest
 │   │   ├── kmeans.zig        # KMeans++
+│   │   ├── dbscan.zig        # DBSCAN density clustering
 │   │   ├── decomp.zig        # PCA
-│   │   ├── cv.zig            # KFold cross-validation
+│   │   ├── cv.zig            # KFold, StratifiedKFold, GridSearchCV
 │   │   ├── pipeline.zig      # Generic Pipeline(EstimatorT)
+│   │   ├── serialize.zig     # Generic comptime-reflective ML model saveModel/loadModel
 │   │   └── csv.zig           # Zero-dependency tabular CSV loader with NaN support
 │   ├── dl/
-│   │   ├── autograd.zig      # Arena-backed Tape + fluent Var autograd engine
-│   │   ├── module.zig        # Comptime reflection (collectParams, deinitModel, train/eval, safetensors)
-│   │   ├── nn.zig            # Linear, Conv2d, ConvTranspose2d, BatchNorm2d, LayerNorm, RMSNorm, Embedding, Dropout, MHA, TransformerBlock, GRUCell
-│   │   ├── optim.zig         # SGD, AdamW, clipGradNorm, CosineAnnealingLR, StepLR
+│   │   ├── autograd.zig      # Arena-backed Tape + fluent Var autograd (Conv1d/2d, Winograd, rectangular SDPA, EmbeddingBag)
+│   │   ├── module.zig        # Comptime reflection (collectParams, deinitModel, train/eval, safetensors, Sequential)
+│   │   ├── nn.zig            # Linear, Conv1d/2d/Transpose2d, BatchNorm2d, LayerNorm, RMSNorm, Embedding/Bag, PositionalEncoding, Dropout, MHA, CrossAttention, TransformerBlock, GRUCell, LSTMCell/LSTM, Sequential
+│   │   ├── optim.zig         # SGD, AdamW, clipGradNorm, CosineAnnealingLR, StepLR, saveState/loadState
 │   │   ├── data.zig          # Shuffling DataLoader
 │   │   ├── io.zig            # Binary checkpoint save/load
 │   │   └── safetensors.zig   # HuggingFace .safetensors encoder/decoder
 │   └── gpu/
 │       ├── vk_raw.zig        # Pure-Zig Vulkan 1.x ABI & dynamic loader (zero C headers)
-│       ├── vulkan.zig        # VulkanBackend, GpuArena, batched command recording
-│       ├── graph.zig         # Resident GPU autograd Graph, Var, Linear, SGD, AdamW
-│       └── kernels/          # 100% pure-Zig SPIR-V compute kernels + shared host/GPU ABI
+│       ├── vulkan.zig        # VulkanBackend, GpuArena, 4-tier fused GEMM & packed FP16 dispatch
+│       ├── graph.zig         # Resident GPU autograd: Graph, Var, Linear (fused linearRelu), Conv2d, MaxPool2d, Embedding, LayerNorm, RMSNorm, SGD, AdamW
+│       └── kernels/          # 9 pure-Zig SPIR-V compute kernels + shared host/GPU ABI
 │           ├── abi.zig
-│           ├── gemm.zig
-│           ├── gemm_small.zig
+│           ├── gemm.zig      # 64x64x16 coalesced FMA GEMM + fused bias/ReLU epilogue
+│           ├── gemm_small.zig# 16x16x16 high-occupancy GEMM + fused epilogue
+│           ├── gemm_med.zig  # 32x32x16 2x2/thread GEMM + fused epilogue
+│           ├── gemm_large.zig# 128x128x16 8x8/thread high-intensity GEMM + fused epilogue
+│           ├── gemm_f16.zig  # Branchless packed FP16-storage / FP32-accumulation GEMM
 │           ├── elemwise.zig
-│           ├── dl_ops.zig
-│           └── optim.zig
+│           ├── dl_ops.zig    # Activations, softmax-CE, in-place ReLU mask, bias grad
+│           ├── nn_ops.zig    # LayerNorm, RMSNorm, Embedding, im2col/col2im, MaxPool2d
+│           └── optim.zig     # Resident GPU SGD & AdamW
 └── examples/
     ├── ml_demo.zig           # Classical ML showcase
     ├── dl_xor.zig            # Autograd MLP on XOR

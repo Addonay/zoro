@@ -10,6 +10,7 @@ pub const core = struct {
     pub const pool = @import("core/pool.zig");
     pub const tensor = @import("core/tensor.zig");
     pub const gemm = @import("core/gemm.zig");
+    pub const winograd = @import("core/winograd.zig");
     pub const ops = @import("core/ops.zig");
     pub const quant = @import("core/quant.zig");
 
@@ -17,6 +18,7 @@ pub const core = struct {
     pub const Tensor = tensor.Tensor;
     pub const Mat = tensor.Tensor(f32);
     pub const QuantizedQ8 = quant.QuantizedQ8;
+    pub const QuantizedQ4 = quant.QuantizedQ4;
     pub const concat = tensor.concat;
     pub const stack = tensor.stack;
 };
@@ -152,6 +154,7 @@ pub const gpu = struct {
     pub const ElemwiseOp = vulkan.ElemwiseOp;
     pub const DlOp = vulkan.DlOp;
     pub const NnOp = vulkan.NnOp;
+    pub const GemmEpilogue = vulkan.GemmEpilogue;
     pub const MemUsage = vulkan.MemUsage;
 
     pub const Graph = graph.GpuGraph;
@@ -180,6 +183,7 @@ test {
     testing.refAllDecls(core.pool);
     testing.refAllDecls(core.tensor);
     testing.refAllDecls(core.gemm);
+    testing.refAllDecls(core.winograd);
     testing.refAllDecls(core.ops);
     testing.refAllDecls(core.quant);
     testing.refAllDecls(ml);

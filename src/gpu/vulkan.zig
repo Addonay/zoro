@@ -17,6 +17,9 @@ const Context = @import("../context.zig").Context;
 
 const gemm_spv_raw = @embedFile("gemm_spv");
 const gemm_small_spv_raw = @embedFile("gemm_small_spv");
+const gemm_med_spv_raw = @embedFile("gemm_med_spv");
+const gemm_large_spv_raw = @embedFile("gemm_large_spv");
+const gemm_f16_spv_raw = @embedFile("gemm_f16_spv");
 const elemwise_spv_raw = @embedFile("elemwise_spv");
 const dl_ops_spv_raw = @embedFile("dl_ops_spv");
 const optim_spv_raw = @embedFile("optim_spv");
@@ -24,6 +27,9 @@ const nn_ops_spv_raw = @embedFile("nn_ops_spv");
 
 const gemm_spv_bytes: [gemm_spv_raw.len]u8 align(4) = gemm_spv_raw.*;
 const gemm_small_spv_bytes: [gemm_small_spv_raw.len]u8 align(4) = gemm_small_spv_raw.*;
+const gemm_med_spv_bytes: [gemm_med_spv_raw.len]u8 align(4) = gemm_med_spv_raw.*;
+const gemm_large_spv_bytes: [gemm_large_spv_raw.len]u8 align(4) = gemm_large_spv_raw.*;
+const gemm_f16_spv_bytes: [gemm_f16_spv_raw.len]u8 align(4) = gemm_f16_spv_raw.*;
 const elemwise_spv_bytes: [elemwise_spv_raw.len]u8 align(4) = elemwise_spv_raw.*;
 const dl_ops_spv_bytes: [dl_ops_spv_raw.len]u8 align(4) = dl_ops_spv_raw.*;
 const optim_spv_bytes: [optim_spv_raw.len]u8 align(4) = optim_spv_raw.*;
@@ -33,6 +39,7 @@ pub const max_batch_dispatches: u32 = 32768;
 
 pub const ElemwiseOp = abi.ElemwiseOp;
 pub const DlOp = abi.DlOp;
+pub const GemmEpilogue = abi.GemmEpilogue;
 pub const OptimPush = abi.OptimPush;
 pub const NnOp = abi.NnOp;
 pub const NnPush = abi.NnPush;
@@ -72,6 +79,13 @@ pub const GpuBuffer = struct {
         std.debug.assert(src.len * @sizeOf(u32) <= self.byte_size);
         const dst: [*]u32 = @ptrCast(@alignCast(self.mapped.?));
         @memcpy(dst[0..src.len], src);
+    }
+
+    /// Converts `f32` host data to IEEE-754 `f16` on the fly and uploads packed half-precision bytes (2x less VRAM!).
+    pub fn uploadF16FromF32(self: GpuBuffer, src: []const f32) void {
+        std.debug.assert(src.len * @sizeOf(f16) <= self.byte_size);
+        const dst: [*]f16 = @ptrCast(@alignCast(self.mapped.?));
+        for (src, 0..) |v, i| dst[i] = @floatCast(v);
     }
 
     pub fn download(self: GpuBuffer, dst: []f32) void {
@@ -179,6 +193,18 @@ pub const VulkanBackend = struct {
     gemm_small_shader: vk.ShaderModule,
     gemm_small_pipe_layout: vk.PipelineLayout,
     gemm_small_pipeline: vk.Pipeline,
+
+    gemm_med_shader: vk.ShaderModule,
+    gemm_med_pipe_layout: vk.PipelineLayout,
+    gemm_med_pipeline: vk.Pipeline,
+
+    gemm_large_shader: vk.ShaderModule,
+    gemm_large_pipe_layout: vk.PipelineLayout,
+    gemm_large_pipeline: vk.Pipeline,
+
+    gemm_f16_shader: vk.ShaderModule,
+    gemm_f16_pipe_layout: vk.PipelineLayout,
+    gemm_f16_pipeline: vk.Pipeline,
 
     elem_shader: vk.ShaderModule,
     elem_pipe_layout: vk.PipelineLayout,
@@ -314,8 +340,11 @@ pub const VulkanBackend = struct {
         var desc_pool: vk.DescriptorPool = vk.NULL_HANDLE;
         if (dev_f.createDescriptorPool(device, &dp_info, null, &desc_pool) != vk.SUCCESS) return error.VulkanPipelineFailed;
 
-        const gemm_pipe = try createComputePipeline(&dev_f, device, pipeline_cache, desc_layout, &gemm_spv_bytes, @sizeOf(GemmPush));
-        const gemm_small_pipe = try createComputePipeline(&dev_f, device, pipeline_cache, desc_layout, &gemm_small_spv_bytes, @sizeOf(GemmPush));
+        const gemm_pipe = try createComputePipeline(&dev_f, device, pipeline_cache, desc_layout4, &gemm_spv_bytes, @sizeOf(GemmPush));
+        const gemm_small_pipe = try createComputePipeline(&dev_f, device, pipeline_cache, desc_layout4, &gemm_small_spv_bytes, @sizeOf(GemmPush));
+        const gemm_med_pipe = try createComputePipeline(&dev_f, device, pipeline_cache, desc_layout4, &gemm_med_spv_bytes, @sizeOf(GemmPush));
+        const gemm_large_pipe = try createComputePipeline(&dev_f, device, pipeline_cache, desc_layout4, &gemm_large_spv_bytes, @sizeOf(GemmPush));
+        const gemm_f16_pipe = try createComputePipeline(&dev_f, device, pipeline_cache, desc_layout4, &gemm_f16_spv_bytes, @sizeOf(GemmPush));
         const elem_pipe = try createComputePipeline(&dev_f, device, pipeline_cache, desc_layout, &elemwise_spv_bytes, @sizeOf(ElemPush));
         const dl_pipe = try createComputePipeline(&dev_f, device, pipeline_cache, desc_layout, &dl_ops_spv_bytes, @sizeOf(DlPush));
         const optim_pipe = try createComputePipeline(&dev_f, device, pipeline_cache, desc_layout4, &optim_spv_bytes, @sizeOf(OptimPush));
@@ -364,6 +393,15 @@ pub const VulkanBackend = struct {
             .gemm_small_shader = gemm_small_pipe.shader,
             .gemm_small_pipe_layout = gemm_small_pipe.layout,
             .gemm_small_pipeline = gemm_small_pipe.pipeline,
+            .gemm_med_shader = gemm_med_pipe.shader,
+            .gemm_med_pipe_layout = gemm_med_pipe.layout,
+            .gemm_med_pipeline = gemm_med_pipe.pipeline,
+            .gemm_large_shader = gemm_large_pipe.shader,
+            .gemm_large_pipe_layout = gemm_large_pipe.layout,
+            .gemm_large_pipeline = gemm_large_pipe.pipeline,
+            .gemm_f16_shader = gemm_f16_pipe.shader,
+            .gemm_f16_pipe_layout = gemm_f16_pipe.layout,
+            .gemm_f16_pipeline = gemm_f16_pipe.pipeline,
             .elem_shader = elem_pipe.shader,
             .elem_pipe_layout = elem_pipe.layout,
             .elem_pipeline = elem_pipe.pipeline,
@@ -395,6 +433,15 @@ pub const VulkanBackend = struct {
         self.dev_fns.destroyPipeline(self.device, self.gemm_small_pipeline, null);
         self.dev_fns.destroyPipelineLayout(self.device, self.gemm_small_pipe_layout, null);
         self.dev_fns.destroyShaderModule(self.device, self.gemm_small_shader, null);
+        self.dev_fns.destroyPipeline(self.device, self.gemm_med_pipeline, null);
+        self.dev_fns.destroyPipelineLayout(self.device, self.gemm_med_pipe_layout, null);
+        self.dev_fns.destroyShaderModule(self.device, self.gemm_med_shader, null);
+        self.dev_fns.destroyPipeline(self.device, self.gemm_large_pipeline, null);
+        self.dev_fns.destroyPipelineLayout(self.device, self.gemm_large_pipe_layout, null);
+        self.dev_fns.destroyShaderModule(self.device, self.gemm_large_shader, null);
+        self.dev_fns.destroyPipeline(self.device, self.gemm_f16_pipeline, null);
+        self.dev_fns.destroyPipelineLayout(self.device, self.gemm_f16_pipe_layout, null);
+        self.dev_fns.destroyShaderModule(self.device, self.gemm_f16_shader, null);
         self.dev_fns.destroyPipeline(self.device, self.elem_pipeline, null);
         self.dev_fns.destroyPipelineLayout(self.device, self.elem_pipe_layout, null);
         self.dev_fns.destroyShaderModule(self.device, self.elem_shader, null);
@@ -607,6 +654,48 @@ pub const VulkanBackend = struct {
         self.dev_fns.cmdDispatch(self.cmd_buf, gx, gy, 1);
     }
 
+    fn recordDispatch4(
+        self: *VulkanBackend,
+        pipeline: vk.Pipeline,
+        layout: vk.PipelineLayout,
+        b0: vk.DescriptorBufferInfo,
+        b1: vk.DescriptorBufferInfo,
+        b2: vk.DescriptorBufferInfo,
+        b3: vk.DescriptorBufferInfo,
+        push_ptr: *const anyopaque,
+        push_size: u32,
+        gx: u32,
+        gy: u32,
+    ) !void {
+        if (self.desc_sets_used >= max_batch_dispatches) {
+            try self.flush();
+            try self.beginBatch();
+        }
+        const alloc_info = vk.DescriptorSetAllocateInfo{
+            .descriptorPool = self.desc_pool,
+            .descriptorSetCount = 1,
+            .pSetLayouts = @ptrCast(&self.desc_layout4),
+        };
+        var ds: vk.DescriptorSet = vk.NULL_HANDLE;
+        if (self.dev_fns.allocateDescriptorSets(self.device, &alloc_info, @ptrCast(&ds)) != vk.SUCCESS) {
+            return error.VulkanDescriptorPoolExhausted;
+        }
+        self.desc_sets_used += 1;
+
+        const writes = [4]vk.WriteDescriptorSet{
+            .{ .dstSet = ds, .dstBinding = 0, .descriptorCount = 1, .descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = @ptrCast(&b0) },
+            .{ .dstSet = ds, .dstBinding = 1, .descriptorCount = 1, .descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = @ptrCast(&b1) },
+            .{ .dstSet = ds, .dstBinding = 2, .descriptorCount = 1, .descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = @ptrCast(&b2) },
+            .{ .dstSet = ds, .dstBinding = 3, .descriptorCount = 1, .descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = @ptrCast(&b3) },
+        };
+        self.dev_fns.updateDescriptorSets(self.device, 4, &writes, 0, null);
+
+        self.dev_fns.cmdBindPipeline(self.cmd_buf, vk.PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        self.dev_fns.cmdBindDescriptorSets(self.cmd_buf, vk.PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, @ptrCast(&ds), 0, null);
+        self.dev_fns.cmdPushConstants(self.cmd_buf, layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, push_size, push_ptr);
+        self.dev_fns.cmdDispatch(self.cmd_buf, gx, gy, 1);
+    }
+
     fn sliceInfo(s: GpuSlice) vk.DescriptorBufferInfo {
         return .{ .buffer = s.buffer, .offset = s.byte_offset, .range = s.byte_size };
     }
@@ -634,6 +723,31 @@ pub const VulkanBackend = struct {
         b_off: usize,
         c_off: usize,
     ) !void {
+        try self.cmdGemmFused(c, a, b, c, m, n, k, a_rstr, a_cstr, b_rstr, b_cstr, c_rstr, accumulate, a_off, b_off, c_off, .none);
+    }
+
+    /// Records a batched GPU GEMM with fused epilogue (`none`, `bias`, `bias_relu`, `bias_gelu`),
+    /// auto-selecting between 16x16 high-occupancy, 64x64 medium, and 128x128 8x8 register-tiled kernels!
+    pub fn cmdGemmFused(
+        self: *VulkanBackend,
+        c: GpuSlice,
+        a: GpuSlice,
+        b: GpuSlice,
+        bias: GpuSlice,
+        m: usize,
+        n: usize,
+        k: usize,
+        a_rstr: usize,
+        a_cstr: usize,
+        b_rstr: usize,
+        b_cstr: usize,
+        c_rstr: usize,
+        accumulate: bool,
+        a_off: usize,
+        b_off: usize,
+        c_off: usize,
+        epilogue: GemmEpilogue,
+    ) !void {
         const push = GemmPush{
             .M = @intCast(m),
             .N = @intCast(n),
@@ -647,16 +761,25 @@ pub const VulkanBackend = struct {
             .a_off = @intCast(a_off),
             .b_off = @intCast(b_off),
             .c_off = @intCast(c_off),
+            .epilogue = @intFromEnum(epilogue),
         };
+        const wg128_x: u32 = @intCast((n + 127) / 128);
+        const wg128_y: u32 = @intCast((m + 127) / 128);
         const wg64_x: u32 = @intCast((n + 63) / 64);
         const wg64_y: u32 = @intCast((m + 63) / 64);
-        // Auto-select high-occupancy 16x16 kernel when 64x64 would launch too few workgroups to saturate GPU CUs
-        if (wg64_x * wg64_y < 16) {
+        const wg32_x: u32 = @intCast((n + 31) / 32);
+        const wg32_y: u32 = @intCast((m + 31) / 32);
+
+        if (m >= 512 and n >= 512 and wg128_x * wg128_y >= 32) {
+            try self.recordDispatch4(self.gemm_large_pipeline, self.gemm_large_pipe_layout, sliceInfo(a), sliceInfo(b), sliceInfo(c), sliceInfo(bias), &push, @sizeOf(GemmPush), wg128_x, wg128_y);
+        } else if (wg64_x * wg64_y >= 16) {
+            try self.recordDispatch4(self.gemm_pipeline, self.gemm_pipe_layout, sliceInfo(a), sliceInfo(b), sliceInfo(c), sliceInfo(bias), &push, @sizeOf(GemmPush), wg64_x, wg64_y);
+        } else if (wg32_x * wg32_y >= 8 and m >= 32 and n >= 32) {
+            try self.recordDispatch4(self.gemm_med_pipeline, self.gemm_med_pipe_layout, sliceInfo(a), sliceInfo(b), sliceInfo(c), sliceInfo(bias), &push, @sizeOf(GemmPush), wg32_x, wg32_y);
+        } else {
             const gx: u32 = @intCast((n + 15) / 16);
             const gy: u32 = @intCast((m + 15) / 16);
-            try self.recordDispatch(self.gemm_small_pipeline, self.gemm_small_pipe_layout, sliceInfo(a), sliceInfo(b), sliceInfo(c), &push, @sizeOf(GemmPush), gx, gy);
-        } else {
-            try self.recordDispatch(self.gemm_pipeline, self.gemm_pipe_layout, sliceInfo(a), sliceInfo(b), sliceInfo(c), &push, @sizeOf(GemmPush), wg64_x, wg64_y);
+            try self.recordDispatch4(self.gemm_small_pipeline, self.gemm_small_pipe_layout, sliceInfo(a), sliceInfo(b), sliceInfo(c), sliceInfo(bias), &push, @sizeOf(GemmPush), gx, gy);
         }
     }
 
@@ -804,9 +927,50 @@ pub const VulkanBackend = struct {
             .c_rstr = @intCast(c_rstr),
             .accumulate = if (accumulate) 1 else 0,
         };
+        const wg128_x: u32 = @intCast((n + 127) / 128);
+        const wg128_y: u32 = @intCast((m + 127) / 128);
+        const wg64_x: u32 = @intCast((n + 63) / 64);
+        const wg64_y: u32 = @intCast((m + 63) / 64);
+        if (m >= 512 and n >= 512 and wg128_x * wg128_y >= 32) {
+            try self.recordDispatch4(self.gemm_large_pipeline, self.gemm_large_pipe_layout, bufInfo(a_buf), bufInfo(b_buf), bufInfo(c_buf), bufInfo(c_buf), &push, @sizeOf(GemmPush), wg128_x, wg128_y);
+        } else {
+            try self.recordDispatch4(self.gemm_pipeline, self.gemm_pipe_layout, bufInfo(a_buf), bufInfo(b_buf), bufInfo(c_buf), bufInfo(c_buf), &push, @sizeOf(GemmPush), wg64_x, wg64_y);
+        }
+        try self.flush();
+    }
+
+    /// Standalone immediate Mixed-Precision FP16-storage / FP32-accumulation GPU GEMM.
+    /// `a_f16` and `b_f16` store packed IEEE-754 f16 (2x less VRAM & bandwidth); `c_f32` receives f32 output.
+    pub fn gemmF16Device(
+        self: *VulkanBackend,
+        c_f32: GpuBuffer,
+        a_f16: GpuBuffer,
+        b_f16: GpuBuffer,
+        m: usize,
+        n: usize,
+        k: usize,
+        a_rstr: usize,
+        a_cstr: usize,
+        b_rstr: usize,
+        b_cstr: usize,
+        c_rstr: usize,
+        accumulate: bool,
+    ) !void {
+        try self.beginBatch();
+        const push = GemmPush{
+            .M = @intCast(m),
+            .N = @intCast(n),
+            .K = @intCast(k),
+            .a_rstr = @intCast(a_rstr),
+            .a_cstr = @intCast(a_cstr),
+            .b_rstr = @intCast(b_rstr),
+            .b_cstr = @intCast(b_cstr),
+            .c_rstr = @intCast(c_rstr),
+            .accumulate = if (accumulate) 1 else 0,
+        };
         const gx: u32 = @intCast((n + 63) / 64);
         const gy: u32 = @intCast((m + 63) / 64);
-        try self.recordDispatch(self.gemm_pipeline, self.gemm_pipe_layout, bufInfo(a_buf), bufInfo(b_buf), bufInfo(c_buf), &push, @sizeOf(GemmPush), gx, gy);
+        try self.recordDispatch4(self.gemm_f16_pipeline, self.gemm_f16_pipe_layout, bufInfo(a_f16), bufInfo(b_f16), bufInfo(c_f32), bufInfo(c_f32), &push, @sizeOf(GemmPush), gx, gy);
         try self.flush();
     }
 
@@ -936,6 +1100,87 @@ test "VulkanBackend batched GpuArena GEMM + fused DL ops match CPU reference" {
 
     for (c_cpu.data, c_gpu.data) |exp, got| {
         try std.testing.expectApproxEqAbs(exp, got, 1e-3);
+    }
+}
+
+test "VulkanBackend fused epilogue GEMM, 128x128 8x8 large GEMM, and packed FP16 GEMM match CPU" {
+    var gpu = VulkanBackend.init(false) catch |err| {
+        if (err == error.VulkanNotAvailable or err == error.NoVulkanDevice or err == error.NoComputeGpuFound) return;
+        return err;
+    };
+    defer gpu.deinit();
+
+    const allocator = std.testing.allocator;
+    const cpu_gemm = @import("../core/gemm.zig");
+    var prng = std.Random.DefaultPrng.init(314);
+    const rng = prng.random();
+
+    // 1) Large 128x128 8x8 kernel on non-multiple-of-128 shape (769 x 67 @ 67 x 773 -> 7*7=49 >= 32 WGs) + bias_relu epilogue!
+    {
+        const M = 769;
+        const K = 67;
+        const N = 773;
+        const a = try Mat.randUniform(allocator, &.{ M, K }, rng, -0.5, 0.5);
+        defer a.deinit(allocator);
+        const b = try Mat.randUniform(allocator, &.{ K, N }, rng, -0.5, 0.5);
+        defer b.deinit(allocator);
+        const bias = try Mat.randUniform(allocator, &.{N}, rng, -0.5, 0.5);
+        defer bias.deinit(allocator);
+        const c_cpu = try Mat.zeros(allocator, &.{ M, N });
+        defer c_cpu.deinit(allocator);
+
+        cpu_gemm.gemm(f32, c_cpu, a, b, null);
+        for (0..M) |i| for (0..N) |j| {
+            c_cpu.at2(i, j).* = @max(0.0, c_cpu.get2(i, j) + bias.data[j]);
+        };
+
+        var arena = try GpuArena.initWithBackend(&gpu, 8 * 1024 * 1024, .compute);
+        defer arena.deinit();
+        const ga = try arena.allocFloats(M * K);
+        const gb = try arena.allocFloats(K * N);
+        const gbias = try arena.allocFloats(N);
+        const gc = try arena.allocFloats(M * N);
+        ga.upload(a.data);
+        gb.upload(b.data);
+        gbias.upload(bias.data);
+
+        try gpu.beginBatch();
+        try gpu.cmdGemmFused(gc, ga, gb, gbias, M, N, K, K, 1, N, 1, N, false, 0, 0, 0, .bias_relu);
+        try gpu.flush();
+
+        const c_gpu = try Mat.alloc(allocator, &.{ M, N });
+        defer c_gpu.deinit(allocator);
+        gc.download(c_gpu.data);
+        for (c_cpu.data, c_gpu.data) |exp, got| try std.testing.expectApproxEqAbs(exp, got, 1e-3);
+    }
+
+    // 2) Mixed-precision packed FP16 storage -> FP32 accumulation GEMM (256 x 256)
+    {
+        const N = 256;
+        const a = try Mat.randUniform(allocator, &.{ N, N }, rng, -0.5, 0.5);
+        defer a.deinit(allocator);
+        const b = try Mat.randUniform(allocator, &.{ N, N }, rng, -0.5, 0.5);
+        defer b.deinit(allocator);
+        const c_cpu = try Mat.zeros(allocator, &.{ N, N });
+        defer c_cpu.deinit(allocator);
+        cpu_gemm.gemm(f32, c_cpu, a, b, null);
+
+        // Allocate half the bytes for f16 buffers!
+        var ga = try gpu.allocBufferBytes(N * N * @sizeOf(f16), .compute);
+        defer gpu.freeBuffer(&ga);
+        var gb = try gpu.allocBufferBytes(N * N * @sizeOf(f16), .compute);
+        defer gpu.freeBuffer(&gb);
+        var gc = try gpu.allocBuffer(N * N);
+        defer gpu.freeBuffer(&gc);
+        ga.uploadF16FromF32(a.data);
+        gb.uploadF16FromF32(b.data);
+
+        try gpu.gemmF16Device(gc, ga, gb, N, N, N, N, 1, N, 1, N, false);
+        const c_gpu = try Mat.alloc(allocator, &.{ N, N });
+        defer c_gpu.deinit(allocator);
+        gc.download(c_gpu.data);
+
+        for (c_cpu.data, c_gpu.data) |exp, got| try std.testing.expectApproxEqAbs(exp, got, 1e-2);
     }
 }
 

@@ -1,6 +1,5 @@
-//! Pure-Zig Vulkan SPIR-V Compute Kernel: High-Occupancy 16x16 Shared-Memory GEMM
-//! Designed for small/skinny matrices (e.g. MNIST batch=64 x 128 or 64 x 10) where a 64x64
-//! tile would only launch 1-2 workgroups and leave most GPU Compute Units idle.
+//! Pure-Zig Vulkan SPIR-V Compute Kernel: Razor-Lean High-Occupancy 16x16 Shared-Memory GEMM
+//! with lightweight fused epilogue (`none`, `bias`, `bias_relu` — zero transcendental bloat!).
 
 const std = @import("std");
 const spv = std.spirv;
@@ -21,6 +20,10 @@ const buf_b = @extern(*addrspace(.storage_buffer) const FloatBuf, .{
 const buf_c = @extern(*addrspace(.storage_buffer) FloatBuf, .{
     .name = "C",
     .decoration = .{ .descriptor = .{ .set = 0, .binding = 2 } },
+});
+const buf_bias = @extern(*addrspace(.storage_buffer) const FloatBuf, .{
+    .name = "Bias",
+    .decoration = .{ .descriptor = .{ .set = 0, .binding = 3 } },
 });
 const pc = @extern(*addrspace(.push_constant) const abi.GemmPush, .{
     .name = "pc",
@@ -67,6 +70,11 @@ export fn main() callconv(.{ .spirv_kernel = .{ .x = 16, .y = 16, .z = 1 } }) vo
     }
 
     if (row < M and col < N) {
+        const epi = pc.epilogue;
+        if (epi != 0) {
+            acc += buf_bias.data[col];
+            if (epi == 2) acc = @max(0.0, acc);
+        }
         const idx = pc.c_off + row * pc.c_rstr + col;
         if (pc.accumulate != 0) {
             buf_c.data[idx] += acc;

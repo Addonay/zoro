@@ -31,6 +31,9 @@ pub fn build(b: *std.Build) void {
     // Internal pure-Zig GPU compute kernels compiled directly to Vulkan SPIR-V
     const gemm_spv = compileZigShader(b, "gemm", "src/gpu/kernels/gemm.zig");
     const gemm_small_spv = compileZigShader(b, "gemm_small", "src/gpu/kernels/gemm_small.zig");
+    const gemm_med_spv = compileZigShader(b, "gemm_med", "src/gpu/kernels/gemm_med.zig");
+    const gemm_large_spv = compileZigShader(b, "gemm_large", "src/gpu/kernels/gemm_large.zig");
+    const gemm_f16_spv = compileZigShader(b, "gemm_f16", "src/gpu/kernels/gemm_f16.zig");
     const elemwise_spv = compileZigShader(b, "elemwise", "src/gpu/kernels/elemwise.zig");
     const dl_ops_spv = compileZigShader(b, "dl_ops", "src/gpu/kernels/dl_ops.zig");
     const optim_spv = compileZigShader(b, "optim", "src/gpu/kernels/optim.zig");
@@ -45,6 +48,9 @@ pub fn build(b: *std.Build) void {
     });
     zoro_mod.addAnonymousImport("gemm_spv", .{ .root_source_file = gemm_spv });
     zoro_mod.addAnonymousImport("gemm_small_spv", .{ .root_source_file = gemm_small_spv });
+    zoro_mod.addAnonymousImport("gemm_med_spv", .{ .root_source_file = gemm_med_spv });
+    zoro_mod.addAnonymousImport("gemm_large_spv", .{ .root_source_file = gemm_large_spv });
+    zoro_mod.addAnonymousImport("gemm_f16_spv", .{ .root_source_file = gemm_f16_spv });
     zoro_mod.addAnonymousImport("elemwise_spv", .{ .root_source_file = elemwise_spv });
     zoro_mod.addAnonymousImport("dl_ops_spv", .{ .root_source_file = dl_ops_spv });
     zoro_mod.addAnonymousImport("optim_spv", .{ .root_source_file = optim_spv });
