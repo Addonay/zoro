@@ -220,3 +220,52 @@ test "KNNClassifier Context API" {
     const q = ctx.tensor(&.{ 2, 2 }, &q_data);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), try knn.score(q, &[_]u32{ 0, 1 }), 1e-6);
 }
+
+test "KNNRegressor interpolates with k=1 and averages with k=3" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
+    defer ctx.destroy();
+
+    var x_data = [_]f32{ 0, 1, 2, 3, 4, 5 };
+    var y_data = [_]f32{ 0, 2, 4, 6, 8, 10 };
+    const x = ctx.tensor(&.{ 6, 1 }, &x_data);
+
+    var knn1 = KNNRegressor.init(ctx, .{ .k = 1 });
+    defer knn1.deinit();
+    try knn1.fit(x, &y_data);
+    const p1 = try knn1.predict(x);
+    defer ctx.free(p1);
+    for (p1, y_data) |got, exp| try std.testing.expectApproxEqAbs(exp, got, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), try knn1.score(x, &y_data), 1e-5);
+
+    var knn3 = KNNRegressor.init(ctx, .{ .k = 3, .weights = .distance });
+    defer knn3.deinit();
+    try knn3.fit(x, &y_data);
+    const p3 = try knn3.predict(x);
+    defer ctx.free(p3);
+    // middle point has neighbours {1,2,3} -> distance-weighted mean of {2,4,6} == 4
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), p3[2], 1e-4);
+}
+
+test "KNNClassifier SpinPool predict path matches exact training labels" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 2, .seed = 9 });
+    defer ctx.destroy();
+
+    const n = 40;
+    var x_data: [n * 2]f32 = undefined;
+    var y_data: [n]u32 = undefined;
+    for (0..n) |i| {
+        const cls: u32 = @intCast(i % 2);
+        x_data[2 * i] = if (cls == 0) -1.0 - @as(f32, @floatFromInt(i % 5)) * 0.01 else 1.0 + @as(f32, @floatFromInt(i % 5)) * 0.01;
+        x_data[2 * i + 1] = @as(f32, @floatFromInt(i % 7)) * 0.1;
+        y_data[i] = cls;
+    }
+    const x = ctx.tensor(&.{ n, 2 }, &x_data);
+
+    var knn = KNNClassifier.init(ctx, .{ .k = 1 });
+    defer knn.deinit();
+    try knn.fit(x, &y_data);
+
+    const preds = try knn.predict(x); // rows >= 32 -> parallel worker path
+    defer ctx.free(preds);
+    try std.testing.expectEqualSlices(u32, &y_data, preds);
+}

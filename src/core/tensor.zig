@@ -379,3 +379,169 @@ test "Tensor N-D permute, contiguous, and broadcasting" {
     const bc = try col.broadcastTo(bshape.shape[0..bshape.rank]);
     try std.testing.expectEqual(@as(f32, 20), bc.get2(1, 3));
 }
+
+test "Tensor factories, clone, contiguous and reshape" {
+    const allocator = std.testing.allocator;
+    const T = Tensor(f32);
+
+    const z = try T.zeros(allocator, &.{ 2, 3 });
+    defer z.deinit(allocator);
+    for (z.data) |v| try std.testing.expectEqual(@as(f32, 0), v);
+
+    const o = try T.ones(allocator, &.{4});
+    defer o.deinit(allocator);
+    for (o.data) |v| try std.testing.expectEqual(@as(f32, 1), v);
+    try std.testing.expectEqual(@as(usize, 4), o.numel());
+
+    const f = try T.full(allocator, &.{ 3, 2 }, 7.5);
+    defer f.deinit(allocator);
+    for (f.data) |v| try std.testing.expectEqual(@as(f32, 7.5), v);
+
+    var prng = std.Random.DefaultPrng.init(3);
+    const ru = try T.randUniform(allocator, &.{32}, prng.random(), -1.0, 1.0);
+    defer ru.deinit(allocator);
+    for (ru.data) |v| try std.testing.expect(v >= -1.0 and v <= 1.0);
+
+    const rn = try T.randNormal(allocator, &.{ 8, 8 }, prng.random(), 0.0, 1.0);
+    defer rn.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 64), rn.numel());
+
+    const src = try T.alloc(allocator, &.{ 2, 2 });
+    defer src.deinit(allocator);
+    @memcpy(src.data, &[_]f32{ 1, 2, 3, 4 });
+
+    const cloned = try src.clone(allocator);
+    defer cloned.deinit(allocator);
+    try std.testing.expect(cloned.sameShape(src));
+    try std.testing.expectEqualSlices(f32, src.data, cloned.data);
+
+    const view = src.transpose2d();
+    try std.testing.expect(!view.isContiguous());
+    const mat = try view.contiguous(allocator);
+    defer mat.deinit(allocator);
+    try std.testing.expect(mat.isContiguous());
+    try std.testing.expectEqual(@as(f32, 3), mat.get2(0, 1));
+    try std.testing.expectEqual(@as(f32, 2), mat.get2(1, 0));
+
+    const reshaped = src.reshape(&.{4});
+    try std.testing.expectEqual(@as(usize, 1), reshaped.rank);
+    try std.testing.expectEqual(@as(f32, 4), reshaped.get1(3));
+}
+
+test "Tensor rank 1..6 accessors and coordinate helpers" {
+    const allocator = std.testing.allocator;
+    const T = Tensor(f32);
+
+    var t1 = try T.alloc(allocator, &.{5});
+    defer t1.deinit(allocator);
+    for (t1.data, 0..) |*v, i| v.* = @floatFromInt(i);
+    try std.testing.expectEqual(@as(f32, 3), t1.get1(3));
+    t1.at1(3).* = 33;
+    try std.testing.expectEqual(@as(f32, 33), t1.get1(3));
+
+    var t3 = try T.alloc(allocator, &.{ 2, 3, 4 });
+    defer t3.deinit(allocator);
+    for (t3.data, 0..) |*v, i| v.* = @floatFromInt(i);
+    try std.testing.expectEqual(@as(f32, t3.data[1 * 12 + 2 * 4 + 3]), t3.get3(1, 2, 3));
+    t3.at3(1, 2, 3).* = -1;
+    try std.testing.expectEqual(@as(f32, -1), t3.get3(1, 2, 3));
+
+    var t4 = try T.alloc(allocator, &.{ 2, 2, 2, 2 });
+    defer t4.deinit(allocator);
+    for (t4.data, 0..) |*v, i| v.* = @floatFromInt(i);
+    try std.testing.expectEqual(@as(f32, t4.data[1 * 8 + 0 * 4 + 1 * 2 + 1]), t4.get4(1, 0, 1, 1));
+    t4.at4(0, 1, 0, 1).* = 99;
+    try std.testing.expectEqual(@as(f32, 99), t4.get4(0, 1, 0, 1));
+
+    // Rank 5 and rank 6 merely need to construct and address correctly.
+    var t6 = try T.alloc(allocator, &.{ 2, 1, 3, 1, 2, 2 });
+    defer t6.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 6), t6.rank);
+    try std.testing.expectEqual(@as(usize, 24), t6.numel());
+    const coords = [_]usize{ 1, 0, 2, 0, 1, 1 };
+    const off = t6.offsetOf(&coords);
+    try std.testing.expectEqual(@as(usize, ((((1 * 1 + 0) * 3 + 2) * 1 + 0) * 2 + 1) * 2 + 1), off);
+
+    var c = [_]usize{ 0, 0, 0 };
+    T.advanceCoords(&.{ 2, 3, 2 }, &c);
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 0, 0, 1 }, &c);
+    for (0..5) |_| T.advanceCoords(&.{ 2, 3, 2 }, &c);
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 0, 0 }, &c);
+}
+
+test "Tensor slicing, non-contiguous fill/copy, and broadcast errors" {
+    const allocator = std.testing.allocator;
+    const T = Tensor(f32);
+
+    var x = try T.alloc(allocator, &.{ 4, 3 });
+    defer x.deinit(allocator);
+    for (x.data, 0..) |*v, i| v.* = @floatFromInt(i);
+
+    const rows = x.sliceRows(1, 3);
+    try std.testing.expectEqual(@as(usize, 2), rows.rows());
+    try std.testing.expectEqual(@as(f32, 3), rows.get2(0, 0));
+
+    const row = x.rowSlice(2);
+    try std.testing.expectEqual(@as(f32, 6), row[0]);
+    try std.testing.expectEqual(@as(f32, 8), row[2]);
+
+    // fill() through a transposed (non-contiguous) view writes the underlying storage.
+    const tr = x.transpose2d();
+    tr.fill(-7.0);
+    for (x.data) |v| try std.testing.expectEqual(@as(f32, -7.0), v);
+
+    var dst = try T.zeros(allocator, &.{ 3, 4 });
+    defer dst.deinit(allocator);
+    dst.copyFrom(tr);
+    try std.testing.expectEqual(@as(f32, -7.0), dst.get2(0, 0));
+
+    try std.testing.expectError(error.IncompatibleBroadcastShape, x.broadcastTo(&.{ 5, 3 }));
+    try std.testing.expectError(error.IncompatibleBroadcastShape, T.broadcastShape(&.{ 2, 3 }, &.{ 4, 3 }));
+}
+
+test "Tensor formatting for rank 1, rank 2, and higher ranks" {
+    const allocator = std.testing.allocator;
+    const T = Tensor(f32);
+
+    const v = T.fromSlice(&.{3}, try allocator.alloc(f32, 3));
+    defer v.deinit(allocator);
+    @memcpy(v.data, &[_]f32{ 1.5, -2.0, 0.25 });
+    const v_str = try std.fmt.allocPrint(allocator, "{f}", .{v});
+    defer allocator.free(v_str);
+    try std.testing.expect(std.mem.indexOf(u8, v_str, "1.50") != null);
+
+    const m = try T.zeros(allocator, &.{ 2, 2 });
+    defer m.deinit(allocator);
+    const m_str = try std.fmt.allocPrint(allocator, "{f}", .{m});
+    defer allocator.free(m_str);
+    try std.testing.expect(std.mem.indexOf(u8, m_str, "┌─") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m_str, "└─") != null);
+
+    const h = try T.zeros(allocator, &.{ 2, 2, 2 });
+    defer h.deinit(allocator);
+    const h_str = try std.fmt.allocPrint(allocator, "{f}", .{h});
+    defer allocator.free(h_str);
+    try std.testing.expect(std.mem.indexOf(u8, h_str, "Tensor(shape=") != null);
+}
+
+test "rank-1 tensor broadcasts up to rank 6 with zero strides" {
+    const allocator = std.testing.allocator;
+    const T = Tensor(f32);
+
+    const v = try T.alloc(allocator, &.{3});
+    defer v.deinit(allocator);
+    @memcpy(v.data, &[_]f32{ 4, 5, 6 });
+
+    const bc = try v.broadcastTo(&.{ 2, 1, 3, 1, 3 });
+    try std.testing.expectEqual(@as(usize, 5), bc.rank);
+    for (0..bc.rank) |d| {
+        if (bc.shape[d] > 1 and d != 4) try std.testing.expectEqual(@as(usize, 0), bc.strides[d]);
+    }
+    try std.testing.expectEqual(@as(usize, 1), bc.strides[4]);
+    try std.testing.expectEqual(@as(f32, 6), bc.data[bc.offsetOf(&.{ 1, 0, 2, 0, 2 })]);
+
+    // Rank-6 target shape is still supported; rank 7 is rejected.
+    const bc6 = try v.broadcastTo(&.{ 2, 1, 3, 1, 2, 3 });
+    try std.testing.expectEqual(@as(usize, 6), bc6.rank);
+    try std.testing.expectError(error.IncompatibleBroadcastShape, v.broadcastTo(&.{ 2, 1, 3, 1, 2, 4 }));
+}

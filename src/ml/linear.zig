@@ -285,3 +285,67 @@ test "LinearRegression and LogisticRegression Context API" {
     try clf.fit(xc, &yc);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), try clf.score(xc, &yc), 1e-6);
 }
+
+test "LinearRegression: ridge shrinkage, no-intercept fit, predictInto" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
+    defer ctx.destroy();
+
+    var x_data = [_]f32{ 1, 2, 3, 4 };
+    const y = [_]f32{ 3, 5, 7, 9 }; // exact y = 2x + 1
+    const x = ctx.tensor(&.{ 4, 1 }, &x_data);
+
+    var ols = LinearRegression.init(ctx, .{ .alpha = 0.0 });
+    defer ols.deinit();
+    try ols.fit(x, &y);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), ols.weights[0], 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), ols.intercept, 1e-3);
+
+    var ridge = LinearRegression.init(ctx, .{ .alpha = 1e6 });
+    defer ridge.deinit();
+    try ridge.fit(x, &y);
+    try std.testing.expect(@abs(ridge.weights[0]) < @abs(ols.weights[0]));
+
+    var no_int = LinearRegression.init(ctx, .{ .alpha = 0.0, .fit_intercept = false });
+    defer no_int.deinit();
+    try no_int.fit(x, &y);
+    try std.testing.expectEqual(@as(f32, 0.0), no_int.intercept);
+
+    var out: [4]f32 = undefined;
+    ols.predictInto(x, &out);
+    for (out, y) |got, exp| try std.testing.expectApproxEqAbs(exp, got, 1e-3);
+}
+
+test "LogisticRegression multiclass probabilities are normalized and labeled" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 5 });
+    defer ctx.destroy();
+
+    var x_data = [_]f32{
+        0,  0, 0.2,  0.1, 0.1,  0.2,
+        5,  5, 5.1,  4.9, 4.8,  5.2,
+        -5, 5, -5.1, 4.9, -4.9, 5.2,
+    };
+    const y = [_]u32{ 0, 1, 2, 0, 0, 1, 1, 2, 2 };
+    const x = ctx.tensor(&.{ 9, 2 }, &x_data);
+
+    var clf = LogisticRegression.init(ctx, .{ .lr = 0.3, .epochs = 120, .num_classes = 3 });
+    defer clf.deinit();
+    try clf.fit(x, &y);
+    try std.testing.expectEqual(@as(usize, 3), clf.num_classes);
+
+    const probs = try ctx.allocator.alloc(f32, 9 * 3);
+    defer ctx.free(probs);
+    clf.predictProbaInto(x, probs);
+    for (0..9) |i| {
+        var sum: f32 = 0;
+        for (0..3) |c| {
+            const p = probs[i * 3 + c];
+            try std.testing.expect(p >= 0.0 and p <= 1.0);
+            sum += p;
+        }
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), sum, 1e-4);
+    }
+
+    const labels = try clf.predict(x);
+    defer ctx.free(labels);
+    for (labels) |lbl| try std.testing.expect(lbl < 3);
+}

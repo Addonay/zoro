@@ -154,3 +154,36 @@ test "PCA Context API captures dominant axis" {
     defer ctx.freeTensor(recon);
     for (x.data, recon.data) |orig, got| try std.testing.expectApproxEqAbs(orig, got, 1e-3);
 }
+
+test "PCA two components reconstructs rank-2 data embedded in 3D" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 12 });
+    defer ctx.destroy();
+
+    const n = 12;
+    var data: [n * 3]f32 = undefined;
+    for (0..n) |i| {
+        const u = @as(f32, @floatFromInt(i)) - 6.0;
+        const v = @as(f32, @floatFromInt((i * 5) % 7)) - 3.0;
+        data[i * 3 + 0] = u;
+        data[i * 3 + 1] = 0.5 * u + v;
+        data[i * 3 + 2] = -u + 2.0 * v;
+    }
+    const x = ctx.tensor(&.{ n, 3 }, &data);
+
+    var pca = PCA.init(ctx, .{ .n_components = 2 });
+    defer pca.deinit();
+    const z = try pca.fitTransform(x);
+    defer ctx.freeTensor(z);
+    try std.testing.expectEqual(@as(usize, 2), z.cols());
+    try std.testing.expectEqual(@as(usize, n), z.rows());
+
+    var ratio: f32 = 0;
+    for (pca.explained_variance_ratio) |r| ratio += r;
+    try std.testing.expect(ratio > 0.999);
+
+    const recon = try pca.inverseTransform(z);
+    defer ctx.freeTensor(recon);
+    var max_err: f32 = 0;
+    for (data, recon.data) |orig, got| max_err = @max(max_err, @abs(orig - got));
+    try std.testing.expect(max_err < 1e-2);
+}

@@ -181,3 +181,104 @@ test "Context lifecycle and tensor helpers" {
     ctx.matmul(c, a, b);
     try std.testing.expectApproxEqAbs(@as(f32, 16.0), c.get2(0, 0), 1e-5);
 }
+
+test "Context tensor factories produce the requested values and shapes" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 123 });
+    defer ctx.destroy();
+
+    const z = try ctx.zeros(&.{ 2, 3 });
+    defer ctx.freeTensor(z);
+    try std.testing.expectEqual(@as(usize, 2), z.rank);
+    try std.testing.expectEqual(@as(usize, 6), z.numel());
+    for (z.data) |v| try std.testing.expectEqual(@as(f32, 0), v);
+
+    const o = try ctx.ones(&.{3});
+    defer ctx.freeTensor(o);
+    try std.testing.expectEqual(@as(usize, 1), o.rank);
+    for (o.data) |v| try std.testing.expectEqual(@as(f32, 1), v);
+
+    const f = try ctx.full(&.{ 2, 2 }, -3.5);
+    defer ctx.freeTensor(f);
+    for (f.data) |v| try std.testing.expectEqual(@as(f32, -3.5), v);
+
+    const ru = try ctx.randUniform(&.{100}, -2.0, 5.0);
+    defer ctx.freeTensor(ru);
+    for (ru.data) |v| {
+        try std.testing.expect(v >= -2.0 and v <= 5.0);
+    }
+
+    const rn = try ctx.randNormal(&.{ 64, 2 }, 1.0, 0.5);
+    defer ctx.freeTensor(rn);
+    try std.testing.expectEqual(@as(usize, 2), rn.rank);
+    try std.testing.expectEqual(@as(usize, 128), rn.numel());
+
+    const allocated = try ctx.alloc(&.{ 3, 4 });
+    defer ctx.freeTensor(allocated);
+    try std.testing.expectEqual(@as(usize, 12), allocated.numel());
+
+    var stack = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const view = ctx.tensor(&.{ 2, 3 }, &stack);
+    try std.testing.expectEqual(@as(f32, 5), view.get2(1, 1));
+}
+
+test "Context rng is deterministic for identical seeds and diverges otherwise" {
+    const ctx_a = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 99 });
+    defer ctx_a.destroy();
+    const ctx_b = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 99 });
+    defer ctx_b.destroy();
+    const ctx_c = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 100 });
+    defer ctx_c.destroy();
+
+    const a = [_]u64{ ctx_a.rng().int(u64), ctx_a.rng().int(u64), ctx_a.rng().int(u64) };
+    const b = [_]u64{ ctx_b.rng().int(u64), ctx_b.rng().int(u64), ctx_b.rng().int(u64) };
+    const c = [_]u64{ ctx_c.rng().int(u64), ctx_c.rng().int(u64), ctx_c.rng().int(u64) };
+
+    try std.testing.expectEqualSlices(u64, &a, &b);
+    try std.testing.expect(!std.mem.eql(u64, &a, &c));
+}
+
+test "Context device reporting and in-place initialization" {
+    var ctx: Context = undefined;
+    try ctx.initInPlace(std.testing.allocator, .{ .device = .cpu, .threads = 1, .seed = 5 });
+    defer ctx.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), ctx.threadCount());
+    try std.testing.expectEqual(ActiveDevice.cpu, ctx.active_device);
+    try std.testing.expect(ctx.gpuPtr() == null);
+    try std.testing.expect(ctx.poolPtr() == null); // single-threaded: no worker threads
+    try std.testing.expectEqualStrings("CPU (BLIS SIMD)", ctx.deviceName());
+
+    const a = try ctx.full(&.{ 2, 2 }, 3.0);
+    defer ctx.freeTensor(a);
+    const b = try ctx.full(&.{ 2, 2 }, 4.0);
+    defer ctx.freeTensor(b);
+    const dst = try ctx.zeros(&.{ 2, 2 });
+    defer ctx.freeTensor(dst);
+    ctx.matmul(dst, a, b);
+    try std.testing.expectApproxEqAbs(@as(f32, 24.0), dst.get2(1, 1), 1e-5);
+}
+
+test "Context matmul matches a naive reference for rectangular shapes" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 2, .seed = 11 });
+    defer ctx.destroy();
+
+    const M = 7;
+    const K = 9;
+    const N = 5;
+    const a = try ctx.randUniform(&.{ M, K }, -1.0, 1.0);
+    defer ctx.freeTensor(a);
+    const b = try ctx.randUniform(&.{ K, N }, -1.0, 1.0);
+    defer ctx.freeTensor(b);
+    const c = try ctx.zeros(&.{ M, N });
+    defer ctx.freeTensor(c);
+
+    ctx.matmul(c, a, b);
+
+    for (0..M) |i| {
+        for (0..N) |j| {
+            var expected: f32 = 0;
+            for (0..K) |k| expected += a.get2(i, k) * b.get2(k, j);
+            try std.testing.expectApproxEqAbs(expected, c.get2(i, j), 1e-4);
+        }
+    }
+}

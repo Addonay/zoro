@@ -289,3 +289,36 @@ test "LinearSVC & RbfSVC Context API" {
     try svc.fit(x, &y);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), try svc.score(x, &y), 1e-6);
 }
+
+test "LinearSVC fits linearly separable data and supports predictInto" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 2 });
+    defer ctx.destroy();
+
+    var x_data = [_]f32{ -2, 0, -1.5, 0.5, -1, -0.5, 2, 0, 1.5, 0.5, 1, -0.5 };
+    const y = [_]u32{ 0, 0, 0, 1, 1, 1 };
+    const x = ctx.tensor(&.{ 6, 2 }, &x_data);
+
+    var svc = LinearSVC.init(ctx, .{ .c = 10.0, .epochs = 100 });
+    defer svc.deinit();
+    try svc.fit(x, &y);
+
+    var out: [6]u32 = undefined;
+    svc.predictInto(x, &out);
+    try std.testing.expectEqualSlices(u32, &y, &out);
+
+    const preds = try svc.predict(x);
+    defer ctx.free(preds);
+    try std.testing.expectEqualSlices(u32, &y, preds);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), try svc.score(x, &y), 1e-6);
+
+    // Three-class OvR with explicit class count.
+    var x3 = [_]f32{ -4, 0, -4.2, 0.3, 4, 0, 4.2, -0.3, 0, 4, 0.3, 4.2 };
+    const y3 = [_]u32{ 0, 0, 1, 1, 2, 2 };
+    const xm = ctx.tensor(&.{ 6, 2 }, &x3);
+    var svc3 = LinearSVC.init(ctx, .{ .c = 10.0, .epochs = 80, .num_classes = 3 });
+    defer svc3.deinit();
+    try svc3.fit(xm, &y3);
+    const p3 = try svc3.predict(xm);
+    defer ctx.free(p3);
+    for (p3) |lbl| try std.testing.expect(lbl < 3);
+}

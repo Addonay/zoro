@@ -614,3 +614,132 @@ test "Batched TransformerBlock and GRUCell forward + backward converge" {
         try std.testing.expect(l1 < l0 * 0.5);
     }
 }
+
+test "layer forward shapes for 2D and batched 3D inputs" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 3 });
+    defer ctx.destroy();
+
+    var linear = try Linear.init(ctx, 4, 6, .{ .init = .xavier_uniform });
+    defer linear.deinit();
+    var norm = try LayerNorm.init(ctx, 6, .{});
+    defer norm.deinit();
+    var rms = try RMSNorm.init(ctx, 6, .{});
+    defer rms.deinit();
+    var emb = try Embedding.init(ctx, 10, 6, .{});
+    defer emb.deinit();
+
+    var tape = ag.Tape.init(ctx);
+    defer tape.deinit();
+
+    var x2_buf = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const x2 = tape.input(ctx.tensor(&.{ 2, 4 }, &x2_buf));
+    const y2 = linear.forward(x2);
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 6 }, y2.dims());
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 6 }, norm.forward(y2).dims());
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 6 }, rms.forward(y2).dims());
+
+    var x3_buf: [2 * 3 * 4]f32 = undefined;
+    for (&x3_buf, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 5)) - 2.0;
+    const x3 = tape.input(ctx.tensor(&.{ 2, 3, 4 }, &x3_buf));
+    const y3 = linear.forward(x3);
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 3, 6 }, y3.dims());
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 3, 6 }, norm.forward(y3).dims());
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 3, 6 }, rms.forward(y3).dims());
+
+    const ids = [_]u32{ 1, 5, 9 };
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 3, 6 }, emb.forward(&tape, &ids).dims());
+    const batched_ids = [_]u32{ 0, 1, 2, 3, 4, 5 };
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 3, 6 }, emb.forwardBatched(&tape, 2, 3, &batched_ids).dims());
+}
+
+test "conv2d, pooling and batchnorm forward shapes" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
+    defer ctx.destroy();
+
+    var conv = try Conv2d.init(ctx, 1, 4, 3, .{ .stride = 2, .padding = 1 });
+    defer conv.deinit();
+    var bn = try BatchNorm2d.init(ctx, 4, .{});
+    defer bn.deinit();
+
+    var tape = ag.Tape.init(ctx);
+    defer tape.deinit();
+
+    var img_buf: [6 * 6]f32 = undefined;
+    for (&img_buf, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 9)) / 9.0;
+    const img = tape.input(ctx.tensor(&.{ 1, 1, 6, 6 }, &img_buf));
+
+    const conv_out = conv.forward(img);
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 4, 3, 3 }, conv_out.dims());
+
+    const bn_out = bn.forward(conv_out);
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 4, 3, 3 }, bn_out.dims());
+
+    const mp = bn_out.maxPool2d(2, 1);
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 4, 2, 2 }, mp.dims());
+    const ap = bn_out.avgPool2d(2, 1);
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 4, 2, 2 }, ap.dims());
+
+    // BatchNorm running stats update in training mode but not in eval mode.
+    const module = @import("module.zig");
+    const rm_before = try ctx.allocator.dupe(f32, bn.running_mean);
+    defer ctx.allocator.free(rm_before);
+    _ = bn.forward(conv.forward(img));
+    try std.testing.expect(!std.mem.eql(f32, rm_before, bn.running_mean));
+
+    module.eval(&bn);
+    const rm_eval = try ctx.allocator.dupe(f32, bn.running_mean);
+    defer ctx.allocator.free(rm_eval);
+    _ = bn.forward(conv.forward(img));
+    try std.testing.expectEqualSlices(f32, rm_eval, bn.running_mean);
+}
+
+test "MultiHeadAttention preserves [T,D] and [B,T,D] shapes" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 8 });
+    defer ctx.destroy();
+
+    var mha = try MultiHeadAttention.init(ctx, 8, 2, .{ .causal = true });
+    defer mha.deinit();
+
+    var tape = ag.Tape.init(ctx);
+    defer tape.deinit();
+
+    var x_buf: [4 * 8]f32 = undefined;
+    for (&x_buf, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) * 0.1 - 0.3;
+    const x = tape.input(ctx.tensor(&.{ 4, 8 }, &x_buf));
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 4, 8 }, mha.forward(x).dims());
+
+    var xb_buf: [2 * 4 * 8]f32 = undefined;
+    for (&xb_buf, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 5)) * 0.2 - 0.4;
+    const xb = tape.input(ctx.tensor(&.{ 2, 4, 8 }, &xb_buf));
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 4, 8 }, mha.forward(xb).dims());
+
+    // Direct 3D SDPA on [H, T, D] tensors.
+    var q_buf: [2 * 3 * 2]f32 = undefined;
+    for (&q_buf, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 3)) - 1.0;
+    const q = tape.input(ctx.tensor(&.{ 2, 3, 2 }, &q_buf));
+    const attn = q.sdpa(q, q, true);
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 3, 2 }, attn.dims());
+}
+
+test "Dropout layer honors train/eval mode" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
+    defer ctx.destroy();
+
+    var tape = ag.Tape.init(ctx);
+    defer tape.deinit();
+
+    var x_buf = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const x = tape.input(ctx.tensor(&.{ 8, 1 }, &x_buf));
+
+    var drop = Dropout.init(0.5);
+    const train_out = drop.forward(x).value();
+    var zeros: usize = 0;
+    for (train_out.data) |v| {
+        if (v == 0.0) zeros += 1;
+    }
+    try std.testing.expect(zeros > 0);
+
+    drop.training = false;
+    const eval_out = drop.forward(x).value();
+    try std.testing.expectEqualSlices(f32, x_buf[0..], eval_out.data[0..8]);
+}

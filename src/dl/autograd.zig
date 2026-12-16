@@ -1633,3 +1633,425 @@ test "fluent Tape/Var API + BatchNorm2d + ConvTranspose2d + Broadcast + 4D SDPA 
         }
     }
 }
+
+/// Central finite-difference gradient check: `run` builds a scalar loss from
+/// `(tape, param, target, extra)` and `p.grad` must match the numerical gradient.
+fn gradCheck(
+    tape: *Tape,
+    p: *Param,
+    tgt: Mat,
+    comptime run: fn (*Tape, *Param, Mat, *anyopaque) Var,
+    extra: *anyopaque,
+    eps: f32,
+    tol: f32,
+) !void {
+    p.zeroGrad();
+    const loss = run(tape, p, tgt, extra);
+    try tape.backward(loss);
+
+    const analytic = try std.testing.allocator.dupe(f32, p.grad.data);
+    defer std.testing.allocator.free(analytic);
+
+    for (0..p.data.data.len) |i| {
+        const orig = p.data.data[i];
+        p.data.data[i] = orig + eps;
+        tape.reset();
+        const lp = try run(tape, p, tgt, extra).item();
+        p.data.data[i] = orig - eps;
+        tape.reset();
+        const lm = try run(tape, p, tgt, extra).item();
+        p.data.data[i] = orig;
+        try std.testing.expectApproxEqAbs((lp - lm) / (2 * eps), analytic[i], tol);
+    }
+}
+
+test "activation op gradients match finite differences" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 17 });
+    defer ctx.destroy();
+    const eps: f32 = 1e-3;
+
+    var p = try Param.init(ctx, &.{ 2, 3 });
+    defer p.deinit();
+    @memcpy(p.data.data, &[_]f32{ -1.3, -0.4, 0.7, 1.1, -2.0, 0.2 });
+    var tgt_buf = [_]f32{ 0.3, -0.2, 0.5, -0.6, 0.1, 0.9 };
+    const tgt = Mat.fromSlice(&.{ 2, 3 }, &tgt_buf);
+
+    var tape = Tape.init(ctx);
+    defer tape.deinit();
+
+    const Kind = enum { relu, leaky, gelu, silu, sigmoid, tanh, softmax };
+    const Extra = struct { kind: Kind };
+    const run = struct {
+        fn f(t: *Tape, pp: *Param, tgt_m: Mat, raw: *anyopaque) Var {
+            const e: *const Extra = @ptrCast(@alignCast(raw));
+            const x = t.param(pp);
+            const y = switch (e.kind) {
+                .relu => x.relu(),
+                .leaky => x.leakyRelu(0.1),
+                .gelu => x.gelu(),
+                .silu => x.silu(),
+                .sigmoid => x.sigmoid(),
+                .tanh => x.tanh(),
+                .softmax => x.softmax(),
+            };
+            return y.mseLoss(tgt_m);
+        }
+    }.f;
+
+    for ([_]Kind{ .relu, .leaky, .gelu, .silu, .sigmoid, .tanh, .softmax }) |kind| {
+        var extra = Extra{ .kind = kind };
+        try gradCheck(&tape, &p, tgt, run, &extra, eps, 2e-2);
+    }
+}
+
+test "matmul/addBias/scale/reshape/permute and broadcast add/sub/mul gradients" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 23 });
+    defer ctx.destroy();
+    const eps: f32 = 1e-3;
+
+    var a = try Param.init(ctx, &.{ 2, 3 });
+    defer a.deinit();
+    @memcpy(a.data.data, &[_]f32{ 0.5, -1.0, 2.0, -0.3, 0.8, 1.5 });
+    var w = try Param.init(ctx, &.{ 3, 2 });
+    defer w.deinit();
+    @memcpy(w.data.data, &[_]f32{ 1.0, -0.5, 0.25, 2.0, -1.5, 0.75 });
+    var bias = try Param.init(ctx, &.{2});
+    defer bias.deinit();
+    @memcpy(bias.data.data, &[_]f32{ 0.1, -0.2 });
+    var offset = try Param.init(ctx, &.{ 1, 3 });
+    defer offset.deinit();
+    @memcpy(offset.data.data, &[_]f32{ 0.3, -0.4, 0.2 });
+
+    var tgt_buf = [_]f32{ 1.0, -1.0, 0.5, 0.25 };
+    const tgt = Mat.fromSlice(&.{ 2, 2 }, &tgt_buf);
+
+    var tape = Tape.init(ctx);
+    defer tape.deinit();
+
+    const LinExtra = struct { a_param: *Param, w: *Param, bias: *Param };
+    var lin_extra = LinExtra{ .a_param = &a, .w = &w, .bias = &bias };
+    const run_a = struct {
+        fn f(t: *Tape, pp: *Param, tgt_m: Mat, raw: *anyopaque) Var {
+            const e: *const LinExtra = @ptrCast(@alignCast(raw));
+            return t.param(pp)
+                .matmul(t.param(e.w))
+                .addBias(t.param(e.bias))
+                .scale(0.5)
+                .reshape(&.{4})
+                .permute(&.{0})
+                .mseLoss(tgt_m);
+        }
+    }.f;
+    const run_w = struct {
+        fn f(t: *Tape, pp: *Param, tgt_m: Mat, raw: *anyopaque) Var {
+            const e: *const LinExtra = @ptrCast(@alignCast(raw));
+            return t.param(e.a_param)
+                .matmul(t.param(pp))
+                .addBias(t.param(e.bias))
+                .scale(0.5)
+                .reshape(&.{4})
+                .permute(&.{0})
+                .mseLoss(tgt_m);
+        }
+    }.f;
+    const run_bias = struct {
+        fn f(t: *Tape, pp: *Param, tgt_m: Mat, raw: *anyopaque) Var {
+            const e: *const LinExtra = @ptrCast(@alignCast(raw));
+            return t.param(e.a_param)
+                .matmul(t.param(e.w))
+                .addBias(t.param(pp))
+                .scale(0.5)
+                .reshape(&.{4})
+                .permute(&.{0})
+                .mseLoss(tgt_m);
+        }
+    }.f;
+    try gradCheck(&tape, &a, tgt, run_a, &lin_extra, eps, 1e-2);
+    try gradCheck(&tape, &w, tgt, run_w, &lin_extra, eps, 1e-2);
+    try gradCheck(&tape, &bias, tgt, run_bias, &lin_extra, eps, 1e-2);
+
+    const ElemExtra = struct { offset: *Param };
+    var elem_extra = ElemExtra{ .offset = &offset };
+    var elem_tgt_buf = [_]f32{ 0.5, -0.5, 0.25, -0.25, 0.75, -0.75 };
+    const elem_tgt = Mat.fromSlice(&.{ 2, 3 }, &elem_tgt_buf);
+    const run_elem = struct {
+        fn f(t: *Tape, pp: *Param, tgt_m: Mat, raw: *anyopaque) Var {
+            const e: *const ElemExtra = @ptrCast(@alignCast(raw));
+            const x = t.param(pp);
+            const o = t.param(e.offset);
+            return x.add(o).sub(x.mul(o)).mul(x).mseLoss(tgt_m);
+        }
+    }.f;
+    try gradCheck(&tape, &a, elem_tgt, run_elem, &elem_extra, eps, 2e-2);
+}
+
+test "loss op gradients (mse, huber, bce-with-logits, cross entropy) match finite differences" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 31 });
+    defer ctx.destroy();
+    const eps: f32 = 1e-3;
+
+    var p = try Param.init(ctx, &.{ 3, 2 });
+    defer p.deinit();
+    @memcpy(p.data.data, &[_]f32{ 0.4, -0.7, 1.2, 0.3, -1.5, 0.9 });
+
+    var tgt_buf = [_]f32{ 0.2, -0.1, 0.7, 0.4, -0.8, 0.6 };
+    const tgt = Mat.fromSlice(&.{ 3, 2 }, &tgt_buf);
+    var prob_tgt_buf = [_]f32{ 0.0, 1.0, 1.0, 0.0, 0.0, 1.0 };
+    const prob_tgt = Mat.fromSlice(&.{ 3, 2 }, &prob_tgt_buf);
+
+    var tape = Tape.init(ctx);
+    defer tape.deinit();
+
+    const LossKind = enum { mse, huber, bce, cross_entropy };
+    const Extra = struct { kind: LossKind };
+    const run = struct {
+        fn f(t: *Tape, pp: *Param, tgt_m: Mat, raw: *anyopaque) Var {
+            const e: *const Extra = @ptrCast(@alignCast(raw));
+            const x = t.param(pp);
+            return switch (e.kind) {
+                .mse => x.mseLoss(tgt_m),
+                .huber => x.huberLoss(tgt_m, 0.5),
+                .bce => x.bceWithLogits(tgt_m),
+                .cross_entropy => x.crossEntropy(&[_]u8{ 0, 1, 0 }),
+            };
+        }
+    }.f;
+
+    for ([_]LossKind{ .mse, .huber }) |kind| {
+        var extra = Extra{ .kind = kind };
+        try gradCheck(&tape, &p, tgt, run, &extra, eps, 1e-2);
+    }
+    var bce_extra = Extra{ .kind = .bce };
+    try gradCheck(&tape, &p, prob_tgt, run, &bce_extra, eps, 1e-2);
+    var ce_extra = Extra{ .kind = .cross_entropy };
+    try gradCheck(&tape, &p, tgt, run, &ce_extra, eps, 2e-2);
+}
+
+test "batchedMatmul (bmm) gradients match finite differences" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 41 });
+    defer ctx.destroy();
+    const eps: f32 = 1e-3;
+
+    var a_param = try Param.init(ctx, &.{ 2, 2, 3 });
+    defer a_param.deinit();
+    for (a_param.data.data, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 4)) * 0.4 - 0.5;
+    var b_param = try Param.init(ctx, &.{ 2, 3, 2 });
+    defer b_param.deinit();
+    for (b_param.data.data, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 5)) * 0.3 - 0.6;
+
+    var tgt_buf: [8]f32 = undefined;
+    for (&tgt_buf, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.1 - 0.4;
+    const tgt = Mat.fromSlice(&.{ 2, 2, 2 }, &tgt_buf);
+
+    var tape = Tape.init(ctx);
+    defer tape.deinit();
+
+    const Extra = struct { a: *Param };
+    var extra = Extra{ .a = &a_param };
+    const run = struct {
+        fn f(t: *Tape, pp: *Param, tgt_m: Mat, raw: *anyopaque) Var {
+            const e: *const Extra = @ptrCast(@alignCast(raw));
+            return t.param(e.a).bmm(t.param(pp)).mseLoss(tgt_m);
+        }
+    }.f;
+    try gradCheck(&tape, &b_param, tgt, run, &extra, eps, 1e-2);
+}
+
+test "conv2d, maxPool2d and avgPool2d gradients match finite differences" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 53 });
+    defer ctx.destroy();
+    const eps: f32 = 1e-3;
+    var prng = std.Random.DefaultPrng.init(5);
+    const rng = prng.random();
+
+    var x_p = try Param.init(ctx, &.{ 1, 1, 3, 3 });
+    defer x_p.deinit();
+    for (x_p.data.data) |*v| v.* = rng.float(f32) - 0.5;
+    var w_p = try Param.init(ctx, &.{ 2, 1, 2, 2 });
+    defer w_p.deinit();
+    for (w_p.data.data) |*v| v.* = rng.float(f32) - 0.5;
+    var conv_tgt_buf: [2 * 2 * 2]f32 = undefined;
+    for (&conv_tgt_buf) |*v| v.* = rng.float(f32) - 0.5;
+    const conv_tgt = Mat.fromSlice(&.{ 1, 2, 2, 2 }, &conv_tgt_buf);
+
+    var tape = Tape.init(ctx);
+    defer tape.deinit();
+
+    const ConvExtra = struct { x: *Param };
+    var conv_extra = ConvExtra{ .x = &x_p };
+    const run_conv = struct {
+        fn f(t: *Tape, pp: *Param, tgt_m: Mat, raw: *anyopaque) Var {
+            const e: *const ConvExtra = @ptrCast(@alignCast(raw));
+            return t.wrap(t.conv2d(t.param(e.x).id, t.param(pp).id, null, 1, 0)).mseLoss(tgt_m);
+        }
+    }.f;
+    try gradCheck(&tape, &w_p, conv_tgt, run_conv, &conv_extra, eps, 2e-2);
+
+    // MaxPool2d with strictly increasing inputs (no argmax ties).
+    {
+        var mp_x = try Param.init(ctx, &.{ 1, 1, 4, 4 });
+        defer mp_x.deinit();
+        for (mp_x.data.data, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.37 - 2.0;
+        var pool_tgt_buf: [4]f32 = undefined;
+        for (&pool_tgt_buf) |*v| v.* = rng.float(f32) - 0.5;
+        const pool_tgt = Mat.fromSlice(&.{ 1, 1, 2, 2 }, &pool_tgt_buf);
+
+        const run_max = struct {
+            fn f(t: *Tape, pp: *Param, tgt_m: Mat, _: *anyopaque) Var {
+                return t.param(pp).maxPool2d(2, 2).mseLoss(tgt_m);
+            }
+        }.f;
+        try gradCheck(&tape, &mp_x, pool_tgt, run_max, &tape, eps, 1e-2);
+    }
+
+    // AvgPool2d.
+    {
+        var ap_x = try Param.init(ctx, &.{ 1, 2, 4, 4 });
+        defer ap_x.deinit();
+        for (ap_x.data.data) |*v| v.* = rng.float(f32) - 0.5;
+        var ap_tgt_buf: [8]f32 = undefined;
+        for (&ap_tgt_buf) |*v| v.* = rng.float(f32) - 0.5;
+        const ap_tgt = Mat.fromSlice(&.{ 1, 2, 2, 2 }, &ap_tgt_buf);
+
+        const run_avg = struct {
+            fn f(t: *Tape, pp: *Param, tgt_m: Mat, _: *anyopaque) Var {
+                return t.param(pp).avgPool2d(2, 2).mseLoss(tgt_m);
+            }
+        }.f;
+        try gradCheck(&tape, &ap_x, ap_tgt, run_avg, &tape, eps, 1e-2);
+    }
+}
+
+test "layerNorm, rmsNorm and embedding gradients match finite differences" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 61 });
+    defer ctx.destroy();
+    const eps: f32 = 1e-3;
+
+    var x_p = try Param.init(ctx, &.{ 3, 4 });
+    defer x_p.deinit();
+    for (x_p.data.data, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.21 - 0.9;
+    var gamma = try Param.init(ctx, &.{4});
+    defer gamma.deinit();
+    @memcpy(gamma.data.data, &[_]f32{ 1.0, 0.5, -0.7, 1.3 });
+    var beta = try Param.init(ctx, &.{4});
+    defer beta.deinit();
+    @memcpy(beta.data.data, &[_]f32{ 0.1, -0.2, 0.3, 0.0 });
+    var tgt_buf: [12]f32 = undefined;
+    for (&tgt_buf, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.1 - 0.5;
+    const tgt = Mat.fromSlice(&.{ 3, 4 }, &tgt_buf);
+
+    var tape = Tape.init(ctx);
+    defer tape.deinit();
+
+    const Extra = struct { gamma: *Param, beta: *Param, x: *Param };
+    var extra = Extra{ .gamma = &gamma, .beta = &beta, .x = &x_p };
+    const run_ln_x = struct {
+        fn f(t: *Tape, pp: *Param, tgt_m: Mat, raw: *anyopaque) Var {
+            const e: *const Extra = @ptrCast(@alignCast(raw));
+            return t.wrap(t.layerNorm(t.param(pp).id, t.param(e.gamma).id, t.param(e.beta).id, 1e-5)).mseLoss(tgt_m);
+        }
+    }.f;
+    const run_ln_gamma = struct {
+        fn f(t: *Tape, pp: *Param, tgt_m: Mat, raw: *anyopaque) Var {
+            const e: *const Extra = @ptrCast(@alignCast(raw));
+            return t.wrap(t.layerNorm(t.param(e.x).id, t.param(pp).id, t.param(e.beta).id, 1e-5)).mseLoss(tgt_m);
+        }
+    }.f;
+    try gradCheck(&tape, &x_p, tgt, run_ln_x, &extra, eps, 2e-2);
+    try gradCheck(&tape, &gamma, tgt, run_ln_gamma, &extra, eps, 2e-2);
+
+    const run_rms_x = struct {
+        fn f(t: *Tape, pp: *Param, tgt_m: Mat, raw: *anyopaque) Var {
+            const e: *const Extra = @ptrCast(@alignCast(raw));
+            return t.wrap(t.rmsNorm(t.param(pp).id, t.param(e.gamma).id, 1e-5)).mseLoss(tgt_m);
+        }
+    }.f;
+    try gradCheck(&tape, &x_p, tgt, run_rms_x, &extra, eps, 2e-2);
+
+    // Embedding: repeated ids accumulate their gradient twice.
+    var table = try Param.init(ctx, &.{ 4, 2 });
+    defer table.deinit();
+    for (table.data.data, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.25;
+    const ids = [_]u32{ 1, 1, 3 };
+    var etgt_buf = [_]f32{ 0.1, -0.1, 0.2, -0.2, 0.3, -0.3 };
+    const etgt = Mat.fromSlice(&.{ 3, 2 }, &etgt_buf);
+
+    table.zeroGrad();
+    tape.reset();
+    const eid = try tape.embedding(try tape.paramNode(&table), &ids);
+    try tape.backward(tape.wrap(tape.mseLoss(eid, etgt)));
+
+    const numel: f32 = @floatFromInt(etgt.numel());
+    const expected_row1 = (2.0 * (table.data.get2(1, 0) - etgt.get2(0, 0)) + 2.0 * (table.data.get2(1, 0) - etgt.get2(1, 0))) / numel;
+    try std.testing.expectApproxEqAbs(expected_row1, table.grad.get2(1, 0), 1e-4);
+    try std.testing.expectApproxEqAbs((table.data.get2(3, 0) - etgt.get2(2, 0)) * 2.0 / numel, table.grad.get2(3, 0), 1e-4);
+}
+
+test "dropout masks, scales, and back-propagates in training mode" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
+    defer ctx.destroy();
+
+    var x_p = try Param.init(ctx, &.{64});
+    defer x_p.deinit();
+    for (x_p.data.data, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 5)) + 1.0;
+
+    var tape = Tape.init(ctx);
+    defer tape.deinit();
+
+    var prng = std.Random.DefaultPrng.init(7);
+    const p: f32 = 0.5;
+    const x = tape.param(&x_p);
+    const y = x.dropoutWithRng(p, true, prng.random());
+    const out = y.value();
+    var kept: usize = 0;
+    for (x_p.data.data, out.data) |orig, got| {
+        if (got == 0.0) continue;
+        kept += 1;
+        try std.testing.expectApproxEqAbs(orig / (1.0 - p), got, 1e-5);
+    }
+    try std.testing.expect(kept > 0);
+
+    const tgt = try ctx.zeros(&.{64});
+    defer ctx.freeTensor(tgt);
+    try tape.backward(y.mseLoss(tgt));
+    for (out.data, x_p.grad.data) |o, grad| {
+        if (o == 0.0) try std.testing.expectEqual(@as(f32, 0.0), grad);
+    }
+
+    // Evaluation mode is the identity.
+    tape.reset();
+    const eval_id = try tape.dropout(try tape.paramNode(&x_p), p, false, prng.random());
+    try std.testing.expectEqual(tape.nodes.items[eval_id].data.data[0], x_p.data.data[0]);
+}
+
+test "tape deferred errors, reset, and node bookkeeping" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
+    defer ctx.destroy();
+
+    var tape = Tape.init(ctx);
+    defer tape.deinit();
+
+    var a_buf = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    var b_buf = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const a = tape.input(ctx.tensor(&.{ 2, 3 }, &a_buf));
+    const b = tape.input(ctx.tensor(&.{ 2, 3 }, &b_buf));
+    _ = a.add(b);
+    _ = a.mul(b);
+    try std.testing.expect(tape.nodes.items.len >= 4);
+
+    tape.reset();
+    try std.testing.expectEqual(@as(usize, 0), tape.nodes.items.len);
+    try tape.check();
+
+    // An incompatible broadcast records a deferred error instead of panicking.
+    var wide_buf = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const a2 = tape.input(ctx.tensor(&.{ 2, 3 }, &a_buf));
+    const wide = tape.input(ctx.tensor(&.{ 2, 4 }, &wide_buf));
+    const bad = a2.add(wide);
+    try std.testing.expectError(error.IncompatibleBroadcastShape, tape.check());
+    try std.testing.expectError(error.IncompatibleBroadcastShape, bad.item());
+
+    tape.reset();
+    try tape.check();
+    try std.testing.expectEqual(@as(usize, 0), tape.nodes.items.len);
+}

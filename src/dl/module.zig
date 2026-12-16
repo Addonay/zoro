@@ -59,7 +59,7 @@ fn walkFieldParams(allocator: std.mem.Allocator, list: *std.ArrayList(*ag.Param)
         .@"struct" => try walkParams(allocator, list, field_ptr),
         .array => for (field_ptr) |*elem| try walkFieldParams(allocator, list, elem),
         .pointer => |pinfo| {
-            if (pinfo.size == .slice and !pinfo.is_const and !comptime isIgnoredType(pinfo.child)) {
+            if (pinfo.size == .slice and !pinfo.attrs.@"const" and !comptime isIgnoredType(pinfo.child)) {
                 const elem_info = @typeInfo(pinfo.child);
                 if (pinfo.child == ag.Param or elem_info == .@"struct" or elem_info == .array) {
                     for (field_ptr.*) |*elem| try walkFieldParams(allocator, list, elem);
@@ -108,7 +108,7 @@ fn countField(field_ptr: anytype) usize {
             return s;
         },
         .pointer => |pinfo| {
-            if (pinfo.size == .slice and !pinfo.is_const and !comptime isIgnoredType(pinfo.child)) {
+            if (pinfo.size == .slice and !pinfo.attrs.@"const" and !comptime isIgnoredType(pinfo.child)) {
                 const ei = @typeInfo(pinfo.child);
                 if (pinfo.child == ag.Param or ei == .@"struct" or ei == .array) {
                     var s: usize = 0;
@@ -274,4 +274,120 @@ test "comptime collectParams, paramCount, deinitModel, and safetensors reflectio
     net.layers[0].w.data.fill(0);
     try safetensors.decodeInto(ctx.allocator, blob, named.items);
     try std.testing.expect(net.layers[0].w.data.data[0] != 0.0);
+}
+
+test "reflection walks slices of layers for params and counts" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
+    defer ctx.destroy();
+    const nn = @import("nn.zig");
+
+    const Model = struct {
+        layers: []nn.Linear,
+        head: nn.Linear,
+    };
+
+    const layers = try ctx.allocator.alloc(nn.Linear, 2);
+    layers[0] = try nn.Linear.init(ctx, 2, 4, .{});
+    layers[1] = try nn.Linear.init(ctx, 4, 3, .{});
+    var model = Model{
+        .layers = layers,
+        .head = try nn.Linear.init(ctx, 3, 1, .{}),
+    };
+    defer {
+        for (layers) |*l| l.deinit();
+        ctx.allocator.free(layers);
+        model.head.deinit();
+    }
+
+    // 2*(2*4+4) is not the formula: (2*4+4) + (4*3+3) + (3*1+1) = 12 + 15 + 4
+    try std.testing.expectEqual(@as(usize, 31), paramCount(&model));
+
+    const params = try collectParams(ctx, &model);
+    defer ctx.free(params);
+    try std.testing.expectEqual(@as(usize, 6), params.len);
+    try std.testing.expectEqual(@as(usize, 8), params[0].data.numel());
+    try std.testing.expectEqual(@as(usize, 1), params[5].data.numel());
+}
+
+test "setTraining toggles nested Dropout and BatchNorm2d state" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
+    defer ctx.destroy();
+    const nn = @import("nn.zig");
+
+    const Inner = struct {
+        drop: nn.Dropout,
+        bn: nn.BatchNorm2d,
+    };
+    const Model = struct {
+        inner: Inner,
+        blocks: [2]nn.Dropout,
+    };
+
+    var model = Model{
+        .inner = .{
+            .drop = nn.Dropout.init(0.2),
+            .bn = try nn.BatchNorm2d.init(ctx, 3, .{}),
+        },
+        .blocks = .{ nn.Dropout.init(0.1), nn.Dropout.init(0.3) },
+    };
+    defer model.inner.bn.deinit();
+
+    eval(&model);
+    try std.testing.expect(!model.inner.drop.training);
+    try std.testing.expect(!model.inner.bn.training);
+    for (model.blocks) |d| try std.testing.expect(!d.training);
+
+    train(&model);
+    try std.testing.expect(model.inner.drop.training);
+    try std.testing.expect(model.inner.bn.training);
+    for (model.blocks) |d| try std.testing.expect(d.training);
+}
+
+test "deinitModel calls a layer's own deinit and frees arrays" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
+    defer ctx.destroy();
+    const nn = @import("nn.zig");
+
+    const Model = struct {
+        a: nn.Linear,
+        b: [2]nn.Linear,
+    };
+    var model = Model{
+        .a = try nn.Linear.init(ctx, 3, 4, .{}),
+        .b = .{
+            try nn.Linear.init(ctx, 4, 2, .{}),
+            try nn.Linear.init(ctx, 2, 1, .{}),
+        },
+    };
+    // No manual frees: the testing allocator will report leaks if deinitModel misses any.
+    deinitModel(&model);
+}
+
+test "safetensors save/load through a model struct on disk" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 2 });
+    defer ctx.destroy();
+    const nn = @import("nn.zig");
+
+    const Tiny = struct { fc: nn.Linear, norm: nn.RMSNorm };
+    var model = Tiny{
+        .fc = try nn.Linear.init(ctx, 3, 2, .{}),
+        .norm = try nn.RMSNorm.init(ctx, 2, .{}),
+    };
+    defer deinitModel(&model);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(ctx.allocator, ".zig-cache/tmp/{s}/model.safetensors", .{tmp.sub_path});
+    defer ctx.allocator.free(path);
+
+    const before = try ctx.allocator.dupe(f32, model.fc.w.data.data);
+    defer ctx.allocator.free(before);
+
+    try saveSafetensors(std.testing.io, ctx, path, &model);
+    model.fc.w.data.fill(0);
+    model.norm.gamma.data.fill(0);
+    try loadSafetensors(std.testing.io, ctx, path, &model);
+
+    try std.testing.expectEqualSlices(f32, before, model.fc.w.data.data);
+    for (model.norm.gamma.data.data) |g| try std.testing.expectEqual(@as(f32, 1.0), g);
 }

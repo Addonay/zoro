@@ -132,3 +132,52 @@ test "safetensors encode and decodeInto round-trip" {
     try std.testing.expectEqualSlices(f32, w1.data, w1_out.data);
     try std.testing.expectEqualSlices(f32, b1.data, b1_out.data);
 }
+
+test "safetensors decodes a subset and rejects malformed inputs" {
+    const allocator = std.testing.allocator;
+
+    var a = try Mat.alloc(allocator, &.{ 2, 2 });
+    defer a.deinit(allocator);
+    @memcpy(a.data, &[_]f32{ 1, 2, 3, 4 });
+    var b = try Mat.alloc(allocator, &.{3});
+    defer b.deinit(allocator);
+    @memcpy(b.data, &[_]f32{ 5, 6, 7 });
+
+    const blob = try encode(allocator, &.{
+        .{ .name = "a", .tensor = a },
+        .{ .name = "b", .tensor = b },
+    });
+    defer allocator.free(blob);
+
+    // Decode only the second tensor.
+    var b_out = try Mat.zeros(allocator, &.{3});
+    defer b_out.deinit(allocator);
+    try decodeInto(allocator, blob, &.{.{ .name = "b", .tensor = b_out }});
+    try std.testing.expectEqualSlices(f32, b.data, b_out.data);
+
+    // Unknown tensor name.
+    try std.testing.expectError(error.MissingTensor, decodeInto(allocator, blob, &.{.{ .name = "nope", .tensor = b_out }}));
+
+    // Target has too many elements for the stored payload.
+    var big = try Mat.zeros(allocator, &.{ 4, 4 });
+    defer big.deinit(allocator);
+    try std.testing.expectError(error.ShapeMismatch, decodeInto(allocator, blob, &.{.{ .name = "a", .tensor = big }}));
+
+    // Truncated buffers.
+    try std.testing.expectError(error.InvalidSafetensors, decodeInto(allocator, blob[0..4], &.{}));
+    try std.testing.expectError(error.ShapeMismatch, decodeInto(allocator, blob[0 .. blob.len - 1], &.{.{ .name = "b", .tensor = b_out }}));
+
+    // Unsupported dtype header.
+    {
+        const header = "{\"x\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[0,2]}}";
+        const buf = try allocator.alloc(u8, 8 + header.len + 2);
+        defer allocator.free(buf);
+        std.mem.writeInt(u64, buf[0..8], header.len, .little);
+        @memcpy(buf[8 .. 8 + header.len], header);
+        buf[8 + header.len] = 0;
+        buf[8 + header.len + 1] = 0;
+        var one = [_]f32{0};
+        const target = Mat.fromSlice(&.{1}, &one);
+        try std.testing.expectError(error.UnsupportedDtype, decodeInto(allocator, buf, &.{.{ .name = "x", .tensor = target }}));
+    }
+}

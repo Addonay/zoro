@@ -884,3 +884,40 @@ test "GBDT handles missing (NaN) values + RandomForest Context API" {
     try rf.fit(xf, &y);
     try std.testing.expect((try rf.score(xf, &y)) >= 0.875);
 }
+
+test "GBDTRegressor fits a smooth nonlinear target" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 2, .seed = 4 });
+    defer ctx.destroy();
+
+    const n = 120;
+    const x = try ctx.alloc(&.{ n, 2 });
+    defer ctx.freeTensor(x);
+    const y = try ctx.allocator.alloc(f32, n);
+    defer ctx.free(y);
+
+    for (0..n) |i| {
+        const a = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(n)) * 6.0 - 3.0;
+        const b = @as(f32, @floatFromInt((i * 7) % 13)) / 13.0 - 0.5;
+        x.at2(i, 0).* = a;
+        x.at2(i, 1).* = b;
+        y[i] = 2.0 * a * a - a + 0.5 * b;
+    }
+
+    var gbdt = GBDTRegressor.init(ctx, .{ .n_estimators = 40, .learning_rate = 0.2, .max_depth = 4 });
+    defer gbdt.deinit();
+    try gbdt.fit(x, y);
+
+    const r2 = try gbdt.score(x, y);
+    try std.testing.expect(r2 > 0.85);
+
+    const preds = try gbdt.predict(x);
+    defer ctx.free(preds);
+    try std.testing.expectEqual(@as(usize, n), preds.len);
+
+    // Predicting on out-of-range values stays finite.
+    const probe = try ctx.full(&.{ 1, 2 }, 100.0);
+    defer ctx.freeTensor(probe);
+    const p = try gbdt.predict(probe);
+    defer ctx.free(p);
+    try std.testing.expect(std.math.isFinite(p[0]));
+}

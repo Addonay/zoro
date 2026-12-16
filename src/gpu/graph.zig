@@ -86,7 +86,7 @@ fn walkGpuFieldParams(allocator: std.mem.Allocator, list: *std.ArrayList(*GpuPar
         .@"struct" => try walkGpuParams(allocator, list, field_ptr),
         .array => for (field_ptr) |*elem| try walkGpuFieldParams(allocator, list, elem),
         .pointer => |pinfo| {
-            if (pinfo.size == .slice and !pinfo.is_const and !comptime isIgnoredGpuType(pinfo.child)) {
+            if (pinfo.size == .slice and !pinfo.attrs.@"const" and !comptime isIgnoredGpuType(pinfo.child)) {
                 const elem_info = @typeInfo(pinfo.child);
                 if (pinfo.child == GpuParam or elem_info == .@"struct" or elem_info == .array) {
                     for (field_ptr.*) |*elem| try walkGpuFieldParams(allocator, list, elem);
@@ -805,4 +805,134 @@ test "GpuGraph + GpuLinear + GpuAdamW.forModel solves XOR 100% resident on Vulka
     try std.testing.expect(out_vals[1] > 0.9);
     try std.testing.expect(out_vals[2] > 0.9);
     try std.testing.expect(out_vals[3] < 0.1);
+}
+
+test "GpuParam round-trip and reflection collection (skips without Vulkan)" {
+    const ctx = Context.create(std.testing.allocator, .{ .device = .gpu, .threads = 1, .seed = 1 }) catch |err| {
+        if (err == error.VulkanNotAvailable or err == error.NoVulkanDevice or err == error.NoComputeGpuFound) return;
+        return err;
+    };
+    defer ctx.destroy();
+
+    var arena = try GpuArena.init(ctx, 64 * 1024, .compute);
+    defer arena.deinit();
+
+    var p = try GpuParam.alloc(&arena, 2, 3);
+    p.upload(&[_]f32{ 1, 2, 3, 4, 5, 6 });
+    var out: [6]f32 = undefined;
+    p.download(&out);
+    try std.testing.expectEqualSlices(f32, &[_]f32{ 1, 2, 3, 4, 5, 6 }, &out);
+    try std.testing.expectEqual(@as(usize, 6), p.numel());
+
+    const Net = struct {
+        fc: GpuLinear,
+        extra: [2]GpuParam,
+    };
+    var net = Net{
+        .fc = try GpuLinear.init(ctx, &arena, 3, 2, .{}),
+        .extra = .{ try GpuParam.alloc(&arena, 1, 1), try GpuParam.alloc(&arena, 2, 2) },
+    };
+    const params = try collectParams(ctx, &net);
+    defer ctx.free(params);
+    try std.testing.expectEqual(@as(usize, 4), params.len);
+}
+
+test "GpuGraph elementwise values match CPU formulas (skips without Vulkan)" {
+    const ctx = Context.create(std.testing.allocator, .{ .device = .gpu, .threads = 1 }) catch |err| {
+        if (err == error.VulkanNotAvailable or err == error.NoVulkanDevice or err == error.NoComputeGpuFound) return;
+        return err;
+    };
+    defer ctx.destroy();
+
+    var arena = try GpuArena.init(ctx, 64 * 1024, .compute);
+    defer arena.deinit();
+    var g = try GpuGraph.init(ctx, .{ .scratch_bytes = 512 * 1024 });
+    defer g.deinit();
+
+    const x_vals = [_]f32{ -2, -1, 0, 1, 2, 3 };
+    const x_slice = try arena.allocFloats(6);
+    x_slice.upload(&x_vals);
+
+    try g.begin();
+    const x = g.input(x_slice, 0, 2, 3);
+    const relu_v = x.relu();
+    const sig_v = x.sigmoid();
+    const tanh_v = x.tanh();
+    const gelu_v = x.gelu();
+    const add_v = x.add(relu_v);
+    try g.flush();
+
+    const k: f32 = @sqrt(2.0 / std.math.pi);
+    for (x_vals, 0..) |v, i| {
+        try std.testing.expectApproxEqAbs(@max(v, 0), relu_v.slice().hostSlice()[i], 1e-5);
+        try std.testing.expectApproxEqAbs(1.0 / (1.0 + @exp(-v)), sig_v.slice().hostSlice()[i], 1e-5);
+        try std.testing.expectApproxEqAbs(std.math.tanh(v), tanh_v.slice().hostSlice()[i], 1e-5);
+        try std.testing.expectApproxEqAbs(0.5 * v * (1.0 + std.math.tanh(k * (v + 0.044715 * v * v * v))), gelu_v.slice().hostSlice()[i], 1e-4);
+        try std.testing.expectApproxEqAbs(v + @max(v, 0), add_v.slice().hostSlice()[i], 1e-5);
+    }
+}
+
+test "GpuGraph fused linearOp matches a CPU matmul + bias (skips without Vulkan)" {
+    const ctx = Context.create(std.testing.allocator, .{ .device = .gpu, .threads = 1, .seed = 5 }) catch |err| {
+        if (err == error.VulkanNotAvailable or err == error.NoVulkanDevice or err == error.NoComputeGpuFound) return;
+        return err;
+    };
+    defer ctx.destroy();
+
+    var arena = try GpuArena.init(ctx, 64 * 1024, .compute);
+    defer arena.deinit();
+    var g = try GpuGraph.init(ctx, .{ .scratch_bytes = 512 * 1024 });
+    defer g.deinit();
+
+    var layer = try GpuLinear.init(ctx, &arena, 3, 2, .{ .init = .zeros });
+    const w_vals = [_]f32{ 1, 2, 3, 4, 5, 6 }; // [3, 2]
+    const b_vals = [_]f32{ 0.5, -0.5 };
+    layer.w.upload(&w_vals);
+    layer.b.upload(&b_vals);
+
+    const x_vals = [_]f32{ 1, 0, -1, 2, 1, 0.5 }; // [2, 3]
+    const x_slice = try arena.allocFloats(6);
+    x_slice.upload(&x_vals);
+
+    try g.begin();
+    const y = g.input(x_slice, 0, 2, 3).linear(&layer);
+    try g.flush();
+
+    for (0..2) |i| {
+        for (0..2) |j| {
+            var expected: f32 = b_vals[j];
+            for (0..3) |k2| expected += x_vals[i * 3 + k2] * w_vals[k2 * 2 + j];
+            try std.testing.expectApproxEqAbs(expected, y.slice().hostSlice()[i * 2 + j], 1e-4);
+        }
+    }
+}
+
+test "GpuSGD applies a deterministic gradient step on device (skips without Vulkan)" {
+    const ctx = Context.create(std.testing.allocator, .{ .device = .gpu, .threads = 1 }) catch |err| {
+        if (err == error.VulkanNotAvailable or err == error.NoVulkanDevice or err == error.NoComputeGpuFound) return;
+        return err;
+    };
+    defer ctx.destroy();
+
+    var state_arena = try GpuArena.init(ctx, 64 * 1024, .compute);
+    defer state_arena.deinit();
+
+    var p = try GpuParam.alloc(&state_arena, 2, 1);
+    p.upload(&[_]f32{ 1.0, 2.0 });
+    p.grad.upload(&[_]f32{ 0.5, -0.5 });
+
+    var opt = try GpuSGD.init(ctx, &state_arena, &.{&p}, .{ .lr = 0.1 });
+    defer opt.deinit();
+
+    var g = try GpuGraph.init(ctx, .{ .scratch_bytes = 64 * 1024 });
+    defer g.deinit();
+
+    try g.begin();
+    opt.step(&g);
+    try g.flush();
+
+    var out: [2]f32 = undefined;
+    p.download(&out);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.95), out[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.05), out[1], 1e-5);
 }

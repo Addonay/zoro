@@ -173,3 +173,30 @@ test {
     testing.refAllDecls(gpu.vulkan);
     testing.refAllDecls(gpu.graph);
 }
+
+test "public namespace aliases stay consistent" {
+    const std = @import("std");
+    const T = std.testing;
+
+    try T.expect(Tensor == core.Tensor);
+    try T.expect(Mat == core.Mat);
+    try T.expect(SpinPool == core.SpinPool);
+    try T.expect(Mat.Scalar == f32);
+
+    try T.expect(ml.LinearRegression == ml.linear.LinearRegression);
+    try T.expect(ml.KNNClassifier == ml.neighbors.KNNClassifier);
+    try T.expect(ml.PCA == ml.decomp.PCA);
+    try T.expect(ml.KFold == ml.cv.KFold);
+
+    try T.expect(nn.Linear == nn.layers.Linear);
+    try T.expect(nn.Tape == nn.autograd.Tape);
+    try T.expect(nn.paramCount == nn.module.paramCount);
+    try T.expect(optim.AdamW == @import("dl/optim.zig").AdamW);
+    try T.expect(data.DataLoader == @import("dl/data.zig").DataLoader);
+    try T.expect(io.safetensors == @import("dl/safetensors.zig"));
+
+    try T.expect(gpu.Graph == gpu.graph.GpuGraph);
+    try T.expect(gpu.Var == gpu.graph.GpuVar);
+    try T.expect(DevicePreference.cpu == .cpu);
+    try T.expect(ActiveDevice.gpu == .gpu);
+}

@@ -141,3 +141,49 @@ test "SpinPool parallelFor sums correctly" {
         try std.testing.expectEqual(i * 2 + 1, v);
     }
 }
+
+test "SpinPool thread counts, alignment rounding, and empty work" {
+    var pool: SpinPool = .{};
+    try pool.init(4);
+    defer pool.deinit();
+    try std.testing.expectEqual(@as(usize, 4), pool.threadCount());
+
+    // align_step=8 must round chunk boundaries to multiples of 8 and still cover [0, 100).
+    var seen: [100]bool = @splat(false);
+    const Ctx = struct { seen: *[100]bool };
+    const ctx = Ctx{ .seen = &seen };
+    const worker = struct {
+        fn run(raw: *const anyopaque, start: usize, end: usize) void {
+            const c: *const Ctx = @ptrCast(@alignCast(raw));
+            for (start..end) |i| c.seen[i] = true;
+        }
+    }.run;
+    pool.parallelFor(100, 8, &ctx, worker);
+    for (seen) |s| try std.testing.expect(s);
+
+    // Zero work must not invoke the callback.
+    const counter = struct {
+        var hits: usize = 0;
+        fn run(_: *const anyopaque, _: usize, _: usize) void {
+            hits += 1;
+        }
+    };
+    pool.parallelFor(0, 1, &pool, counter.run);
+    try std.testing.expectEqual(@as(usize, 0), counter.hits);
+
+    // Single-threaded pool falls back to calling the callback inline.
+    var single: SpinPool = .{};
+    try single.init(1);
+    defer single.deinit();
+    try std.testing.expectEqual(@as(usize, 1), single.threadCount());
+    var sum: usize = 0;
+    const SumCtx = struct { sum: *usize };
+    const sctx = SumCtx{ .sum = &sum };
+    single.parallelFor(50, 3, &sctx, struct {
+        fn run(raw: *const anyopaque, start: usize, end: usize) void {
+            const c: *const SumCtx = @ptrCast(@alignCast(raw));
+            for (start..end) |i| c.sum.* += i;
+        }
+    }.run);
+    try std.testing.expectEqual(@as(usize, 1225), sum);
+}

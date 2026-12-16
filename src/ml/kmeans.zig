@@ -155,3 +155,26 @@ test "KMeans Context API separates 2 clusters" {
     try std.testing.expectEqual(labels[3], labels[4]);
     try std.testing.expect(labels[0] != labels[3]);
 }
+
+test "KMeans exposes centroids and finite inertia after convergence" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 21 });
+    defer ctx.destroy();
+
+    var x_data = [_]f32{ 0, 0, 0.1, 0.1, 10, 10, 10.1, 9.9, 20, 0, 20.1, 0.1 };
+    const x = ctx.tensor(&.{ 6, 2 }, &x_data);
+
+    var km = KMeans.init(ctx, .{ .k = 3, .max_iter = 50 });
+    defer km.deinit();
+    try km.fit(x);
+
+    try std.testing.expectEqual(@as(usize, 3), km.centroids.rows());
+    try std.testing.expectEqual(@as(usize, 2), km.centroids.cols());
+    try std.testing.expect(std.math.isFinite(km.inertia) and km.inertia >= 0.0);
+
+    const labels = try km.predict(x);
+    defer ctx.free(labels);
+    try std.testing.expectEqual(labels[0], labels[1]);
+    try std.testing.expectEqual(labels[2], labels[3]);
+    try std.testing.expectEqual(labels[4], labels[5]);
+    try std.testing.expect(labels[0] != labels[2]);
+}

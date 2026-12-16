@@ -167,3 +167,55 @@ test "QuantizedQ8 round-trip and matmul match f32 within quantization tolerance"
         try std.testing.expectApproxEqAbs(exp, got, 0.15);
     }
 }
+
+test "f16 conversion round-trips exactly representable values" {
+    const allocator = std.testing.allocator;
+    const src = [_]f32{ 0, 1, -1, 0.5, -0.25, 2, 1024, -2048 };
+    const half = try toF16(allocator, &src);
+    defer allocator.free(half);
+    const back = try fromF16(allocator, half);
+    defer allocator.free(back);
+    try std.testing.expectEqualSlices(f32, &src, back);
+
+    const empty_h = try toF16(allocator, &[_]f32{});
+    defer allocator.free(empty_h);
+    try std.testing.expectEqual(@as(usize, 0), empty_h.len);
+}
+
+test "QuantizedQ8 handles all-zero rows and ragged group tails" {
+    const allocator = std.testing.allocator;
+    const Mat = Tensor(f32);
+
+    var w = try Mat.zeros(allocator, &.{ 3, 40 }); // group_size=32 -> groups [0..32) and [32..40)
+    defer w.deinit(allocator);
+    w.rowSlice(1)[0] = 1e-3;
+    w.rowSlice(1)[1] = -2e-3;
+    w.rowSlice(2)[0] = 5;
+    w.rowSlice(2)[1] = -5;
+    w.rowSlice(2)[2] = 5;
+    w.rowSlice(2)[3] = -5;
+
+    const q = try QuantizedQ8.quantize2d(allocator, w);
+    defer q.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), q.groups_per_row);
+    try std.testing.expectEqual(@as(f32, 0.0), q.scales[0]); // all-zero row -> zero scale
+
+    const deq = try q.dequantize(allocator);
+    defer deq.deinit(allocator);
+    for (w.data, deq.data) |orig, got| try std.testing.expectApproxEqAbs(orig, got, 0.05);
+
+    // matmulRightTransposed with a 40-wide K and 2 query rows.
+    var x = try Mat.alloc(allocator, &.{ 2, 40 });
+    defer x.deinit(allocator);
+    for (x.data, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) - 3.0;
+    var out = try Mat.zeros(allocator, &.{ 2, 3 });
+    defer out.deinit(allocator);
+    q.matmulRightTransposed(out, x);
+
+    for (0..2) |i| {
+        for (0..3) |j| {
+            const expected = ops.dot(f32, x.rowSlice(i), deq.rowSlice(j));
+            try std.testing.expectApproxEqAbs(expected, out.get2(i, j), 0.1);
+        }
+    }
+}

@@ -279,3 +279,72 @@ test "AdamW minimizes quadratic objective" {
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), p.data.data[0], 1e-2);
     try std.testing.expectApproxEqAbs(@as(f32, -2.0), p.data.data[1], 1e-2);
 }
+
+test "SGD momentum converges and setLr updates the step size" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
+    defer ctx.destroy();
+
+    var p = try ag.Param.init(ctx, &.{2});
+    defer p.deinit();
+    @memcpy(p.data.data, &[_]f32{ 5.0, -3.0 });
+
+    var opt = try SGD.init(ctx, &.{&p}, .{ .lr = 0.05, .momentum = 0.9 });
+    defer opt.deinit();
+
+    for (0..300) |_| {
+        opt.zeroGrad();
+        p.grad.data[0] = 2.0 * (p.data.data[0] - 1.0);
+        p.grad.data[1] = 2.0 * (p.data.data[1] + 2.0);
+        opt.step();
+    }
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), p.data.data[0], 1e-2);
+    try std.testing.expectApproxEqAbs(@as(f32, -2.0), p.data.data[1], 1e-2);
+
+    opt.setLr(0.001);
+    const before = p.data.data[0];
+    opt.zeroGrad();
+    p.grad.data[0] = 1.0;
+    p.grad.data[1] = 0.0;
+    opt.step();
+    try std.testing.expect(@abs(p.data.data[0] - before) < 0.01);
+}
+
+test "clipGradNorm rescales gradients and returns the pre-clip norm" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
+    defer ctx.destroy();
+
+    var p = try ag.Param.init(ctx, &.{2});
+    defer p.deinit();
+    @memcpy(p.grad.data, &[_]f32{ 3, 4 });
+
+    const norm = clipGradNorm(&.{&p}, 1.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), norm, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6), p.grad.data[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), p.grad.data[1], 1e-6);
+
+    // Already below the cap: gradients untouched.
+    @memcpy(p.grad.data, &[_]f32{ 0.3, 0.4 });
+    const small_norm = clipGradNorm(&.{&p}, 1.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), small_norm, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.3), p.grad.data[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), p.grad.data[1], 1e-6);
+}
+
+test "LR schedulers follow their closed forms" {
+    const cos = CosineAnnealingLR{ .max_lr = 1.0, .min_lr = 0.0, .total_steps = 10 };
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), cos.lrAt(0), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), cos.lrAt(5), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), cos.lrAt(10), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), cos.lrAt(100), 1e-6);
+
+    const warm = CosineAnnealingLR{ .max_lr = 1.0, .warmup_steps = 4, .total_steps = 12 };
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), warm.lrAt(0), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), warm.lrAt(3), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), warm.lrAt(4), 1e-6);
+    try std.testing.expect(warm.lrAt(8) < warm.lrAt(6));
+
+    const step = StepLR{ .base_lr = 1.0, .step_size = 3, .gamma = 0.5 };
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), step.lrAt(2), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), step.lrAt(3), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.125), step.lrAt(9), 1e-6);
+}

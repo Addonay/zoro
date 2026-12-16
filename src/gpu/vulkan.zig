@@ -878,3 +878,116 @@ test "VulkanBackend batched GpuArena GEMM + fused DL ops match CPU reference" {
         try std.testing.expectApproxEqAbs(exp, got, 1e-3);
     }
 }
+
+test "GpuBuffer upload/download and GpuArena bump allocation (skips without Vulkan)" {
+    var gpu = VulkanBackend.init(false) catch |err| {
+        if (err == error.VulkanNotAvailable or err == error.NoVulkanDevice or err == error.NoComputeGpuFound) return;
+        return err;
+    };
+    defer gpu.deinit();
+    try std.testing.expect(gpu.deviceName().len > 0);
+
+    var buf = try gpu.allocBuffer(8);
+    defer gpu.freeBuffer(&buf);
+    const src = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    buf.upload(&src);
+    var dst: [8]f32 = undefined;
+    buf.download(&dst);
+    try std.testing.expectEqualSlices(f32, &src, &dst);
+
+    var arena = try GpuArena.initWithBackend(&gpu, 4096, .compute);
+    defer arena.deinit();
+    const s0 = try arena.allocFloats(8);
+    s0.upload(&[_]f32{ 10, 20, 30, 40, 50, 60, 70, 80 });
+    try std.testing.expectEqual(@as(f32, 30), s0.hostSlice()[2]);
+    _ = try arena.allocU32(4);
+    try std.testing.expectError(error.GpuArenaOutOfMemory, arena.allocFloats(4096));
+    arena.reset();
+    const s1 = try arena.allocFloats(8);
+    try std.testing.expectEqual(s0.byte_offset, s1.byte_offset);
+}
+
+test "GPU elemwise kernels match CPU scalar loops (skips without Vulkan)" {
+    var gpu = VulkanBackend.init(false) catch |err| {
+        if (err == error.VulkanNotAvailable or err == error.NoVulkanDevice or err == error.NoComputeGpuFound) return;
+        return err;
+    };
+    defer gpu.deinit();
+
+    var a = try gpu.allocBuffer(16);
+    defer gpu.freeBuffer(&a);
+    var b = try gpu.allocBuffer(16);
+    defer gpu.freeBuffer(&b);
+    var c = try gpu.allocBuffer(16);
+    defer gpu.freeBuffer(&c);
+
+    const av = [_]f32{ 0.5, -1.5, 2, 3, -4, 5, 6, -7, 8, 9, -10, 11, 12, 13, -14, 15 };
+    var bv: [16]f32 = undefined;
+    for (&bv, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.25 - 2.0;
+    a.upload(&av);
+    b.upload(&bv);
+
+    var got: [16]f32 = undefined;
+    try gpu.elemwiseDevice(c, a, b, 16, .add, 0);
+    c.download(&got);
+    for (av, bv, got) |x, y, z| try std.testing.expectApproxEqAbs(x + y, z, 1e-6);
+
+    try gpu.elemwiseDevice(c, a, b, 16, .mul, 0);
+    c.download(&got);
+    for (av, bv, got) |x, y, z| try std.testing.expectApproxEqAbs(x * y, z, 1e-6);
+
+    try gpu.elemwiseDevice(c, a, b, 16, .sub, 0);
+    c.download(&got);
+    for (av, bv, got) |x, y, z| try std.testing.expectApproxEqAbs(x - y, z, 1e-6);
+
+    try gpu.elemwiseDevice(c, a, b, 16, .relu, 0);
+    c.download(&got);
+    for (av, got) |x, z| try std.testing.expectApproxEqAbs(@max(x, 0), z, 1e-6);
+
+    try gpu.elemwiseDevice(c, a, b, 16, .tanh, 0);
+    c.download(&got);
+    for (av, got) |x, z| try std.testing.expectApproxEqAbs(std.math.tanh(x), z, 1e-5);
+
+    try gpu.elemwiseDevice(c, a, b, 16, .scale, 2.5);
+    c.download(&got);
+    for (av, got) |x, z| try std.testing.expectApproxEqAbs(x * 2.5, z, 1e-6);
+}
+
+test "gemmDevice agrees with CPU gemm including transpose strides (skips without Vulkan)" {
+    var gpu = VulkanBackend.init(false) catch |err| {
+        if (err == error.VulkanNotAvailable or err == error.NoVulkanDevice or err == error.NoComputeGpuFound) return;
+        return err;
+    };
+    defer gpu.deinit();
+
+    const allocator = std.testing.allocator;
+    const cpu_gemm = @import("../core/gemm.zig");
+    const M = 17;
+    const K = 23;
+    const N = 9;
+
+    var prng_a = std.Random.DefaultPrng.init(1);
+    var prng_b = std.Random.DefaultPrng.init(2);
+    var a = try Mat.randUniform(allocator, &.{ M, K }, prng_a.random(), -0.5, 0.5);
+    defer a.deinit(allocator);
+    var b = try Mat.randUniform(allocator, &.{ K, N }, prng_b.random(), -0.5, 0.5);
+    defer b.deinit(allocator);
+    var c_cpu = try Mat.zeros(allocator, &.{ M, N });
+    defer c_cpu.deinit(allocator);
+    cpu_gemm.gemm(f32, c_cpu, a, b, null);
+
+    var ga = try gpu.allocBuffer(M * K);
+    defer gpu.freeBuffer(&ga);
+    var gb = try gpu.allocBuffer(K * N);
+    defer gpu.freeBuffer(&gb);
+    var gc = try gpu.allocBuffer(M * N);
+    defer gpu.freeBuffer(&gc);
+    ga.upload(a.data);
+    gb.upload(b.data);
+    try gpu.gemmDevice(gc, ga, gb, M, N, K, K, 1, N, 1, N, false);
+
+    var c_gpu = try Mat.zeros(allocator, &.{ M, N });
+    defer c_gpu.deinit(allocator);
+    gc.download(c_gpu.data);
+    for (c_cpu.data, c_gpu.data) |exp, got| try std.testing.expectApproxEqAbs(exp, got, 1e-3);
+}

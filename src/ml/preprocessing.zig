@@ -230,3 +230,74 @@ test "StandardScaler round-trip" {
     defer ctx.freeTensor(restored);
     for (data, restored.data) |orig, got| try std.testing.expectApproxEqAbs(orig, got, 1e-4);
 }
+
+test "MinMaxScaler maps each column into [0, 1]" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
+    defer ctx.destroy();
+
+    var data = [_]f32{ 10, 100, 20, 200, 30, 300 };
+    const x = ctx.tensor(&.{ 3, 2 }, &data);
+
+    var scaler = MinMaxScaler.init(ctx);
+    defer scaler.deinit();
+
+    const scaled = try scaler.fitTransform(x);
+    defer ctx.freeTensor(scaled);
+
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), scaled.get2(0, 0), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), scaled.get2(1, 1), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), scaled.get2(2, 0), 1e-6);
+
+    // A constant column must not divide by zero (scale defaults to 1).
+    var const_data = [_]f32{ 5, 1, 5, 2, 5, 3 };
+    const cx = ctx.tensor(&.{ 3, 2 }, &const_data);
+    var const_scaler = MinMaxScaler.init(ctx);
+    defer const_scaler.deinit();
+    const cs = try const_scaler.fitTransform(cx);
+    defer ctx.freeTensor(cs);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), cs.get2(2, 0), 1e-6);
+}
+
+test "trainTestSplit partitions without losing or duplicating rows" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 3 });
+    defer ctx.destroy();
+
+    var x_data: [20]f32 = undefined;
+    var y_data: [10]f32 = undefined;
+    for (0..10) |i| {
+        x_data[2 * i] = @floatFromInt(i);
+        x_data[2 * i + 1] = @as(f32, @floatFromInt(i)) + 0.5;
+        y_data[i] = @floatFromInt(i * i);
+    }
+    const x = ctx.tensor(&.{ 10, 2 }, &x_data);
+
+    var split = try trainTestSplit(f32, ctx, x, &y_data, 0.3);
+    defer split.deinit();
+
+    try std.testing.expectEqual(@as(usize, 7), split.x_train.rows());
+    try std.testing.expectEqual(@as(usize, 3), split.x_test.rows());
+    try std.testing.expectEqual(@as(usize, 7), split.y_train.len);
+    try std.testing.expectEqual(@as(usize, 3), split.y_test.len);
+
+    var seen: [10]bool = @splat(false);
+    for (0..split.x_train.rows()) |r| {
+        const idx: usize = @intFromFloat(split.x_train.get2(r, 0));
+        try std.testing.expect(!seen[idx]);
+        try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(idx * idx)), split.y_train[r], 1e-6);
+        seen[idx] = true;
+    }
+    for (0..split.x_test.rows()) |r| {
+        const idx: usize = @intFromFloat(split.x_test.get2(r, 0));
+        try std.testing.expect(!seen[idx]);
+        try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(idx * idx)), split.y_test[r], 1e-6);
+        seen[idx] = true;
+    }
+    for (seen) |s| try std.testing.expect(s);
+}
+
+test "inferClasses derives class counts from labels" {
+    try std.testing.expectEqual(@as(usize, 5), inferClasses(&[_]u32{ 0, 1 }, 5));
+    try std.testing.expectEqual(@as(usize, 4), inferClasses(&[_]u32{ 0, 3, 1 }, null));
+    try std.testing.expectEqual(@as(usize, 2), inferClasses(&[_]u32{ 0, 0 }, null));
+    try std.testing.expectEqual(@as(usize, 2), inferClasses(&[_]u32{}, null));
+}

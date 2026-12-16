@@ -210,6 +210,17 @@ pub fn broadcastBinary(comptime T: type, op: BinaryOp, dest: Tensor(T), a: Tenso
     }
 }
 
+test "ops dot, sqDist, axpy" {
+    const a = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const b = [_]f32{ 2, 2, 2, 2, 2, 2, 2, 2, 2 };
+    try std.testing.expectApproxEqAbs(@as(f32, 90), dot(f32, &a, &b), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 141), sqDist(f32, &a, &b), 1e-5);
+
+    var y = [_]f32{ 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    axpy(f32, 2.0, &a, &y);
+    try std.testing.expectApproxEqAbs(@as(f32, 19), y[8], 1e-5);
+}
+
 test "broadcastBinary N-D add/mul" {
     const allocator = std.testing.allocator;
     const M = Tensor(f32);
@@ -228,13 +239,107 @@ test "broadcastBinary N-D add/mul" {
     try std.testing.expectEqual(@as(f32, 230), out.get3(1, 1, 2));
 }
 
-test "ops dot, sqDist, axpy" {
-    const a = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
-    const b = [_]f32{ 2, 2, 2, 2, 2, 2, 2, 2, 2 };
-    try std.testing.expectApproxEqAbs(@as(f32, 90), dot(f32, &a, &b), 1e-5);
-    try std.testing.expectApproxEqAbs(@as(f32, 141), sqDist(f32, &a, &b), 1e-5);
+test "ops slice kernels agree with scalar loops (f32 and f64)" {
+    const a = [_]f32{ 1, -2, 3.5, 4, -5, 6 };
+    const b = [_]f32{ 0.5, 2, -1, 4, 5, -6 };
+    var dest: [6]f32 = undefined;
 
-    var y = [_]f32{ 1, 1, 1, 1, 1, 1, 1, 1, 1 };
-    axpy(f32, 2.0, &a, &y);
-    try std.testing.expectApproxEqAbs(@as(f32, 19), y[8], 1e-5);
+    addSlice(f32, &dest, &a, &b);
+    for (dest, a, b) |d, av, bv| try std.testing.expectApproxEqAbs(av + bv, d, 1e-6);
+
+    subSlice(f32, &dest, &a, &b);
+    for (dest, a, b) |d, av, bv| try std.testing.expectApproxEqAbs(av - bv, d, 1e-6);
+
+    mulSlice(f32, &dest, &a, &b);
+    for (dest, a, b) |d, av, bv| try std.testing.expectApproxEqAbs(av * bv, d, 1e-6);
+
+    scaleSlice(f32, &dest, &a, 2.5);
+    for (dest, a) |d, av| try std.testing.expectApproxEqAbs(av * 2.5, d, 1e-6);
+
+    try std.testing.expectApproxEqAbs(@as(f32, 7.5), sumSlice(f32, &a), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.25), meanSlice(f32, &a), 1e-5);
+
+    const ad = [_]f64{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const bd = [_]f64{ 9, 8, 7, 6, 5, 4, 3, 2, 1 };
+    try std.testing.expectApproxEqAbs(@as(f64, 165), dot(f64, &ad, &bd), 1e-10);
+    var yd = [_]f64{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    axpy(f64, 0.5, &ad, &yd);
+    try std.testing.expectApproxEqAbs(@as(f64, 4.5), yd[8], 1e-10);
+}
+
+test "ops addBias2d, argmaxSlice, normL2, clipSlice, softmaxRow" {
+    const allocator = std.testing.allocator;
+    const M = Tensor(f32);
+
+    var x = try M.alloc(allocator, &.{ 2, 3 });
+    defer x.deinit(allocator);
+    @memcpy(x.data, &[_]f32{ 1, 2, 3, 4, 5, 6 });
+    var bias = try M.alloc(allocator, &.{3});
+    defer bias.deinit(allocator);
+    @memcpy(bias.data, &[_]f32{ 10, 20, 30 });
+    var out = try M.zeros(allocator, &.{ 2, 3 });
+    defer out.deinit(allocator);
+
+    addBias2d(f32, out, x, bias);
+    try std.testing.expectEqual(@as(f32, 11), out.get2(0, 0));
+    try std.testing.expectEqual(@as(f32, 36), out.get2(1, 2));
+
+    try std.testing.expectEqual(@as(usize, 1), argmaxSlice(f32, &[_]f32{ -1, 5, 3 }));
+    try std.testing.expectEqual(@as(usize, 0), argmaxSlice(f32, &[_]f32{9}));
+    try std.testing.expectApproxEqAbs(@as(f32, 5), normL2(f32, &[_]f32{ 3, 4 }), 1e-6);
+
+    var clip = [_]f32{ -10, -1, 0, 1, 10 };
+    clipSlice(f32, &clip, -2, 2);
+    try std.testing.expectEqualSlices(f32, &[_]f32{ -2, -1, 0, 1, 2 }, &clip);
+
+    var probs: [4]f32 = undefined;
+    softmaxRow(f32, &probs, &[_]f32{ 1, 2, 3, 4 });
+    var sum: f32 = 0;
+    for (probs) |p| sum += p;
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), sum, 1e-5);
+    try std.testing.expect(probs[3] > probs[2] and probs[2] > probs[1] and probs[1] > probs[0]);
+}
+
+test "broadcastBinary sub/mul/div across ranks and non-contiguous inputs" {
+    const allocator = std.testing.allocator;
+    const M = Tensor(f32);
+
+    var a = try M.alloc(allocator, &.{ 2, 3 });
+    defer a.deinit(allocator);
+    @memcpy(a.data, &[_]f32{ 1, 2, 3, 4, 5, 6 });
+    var b = try M.alloc(allocator, &.{3});
+    defer b.deinit(allocator);
+    @memcpy(b.data, &[_]f32{ 2, 4, 8 });
+    var out = try M.zeros(allocator, &.{ 2, 3 });
+    defer out.deinit(allocator);
+
+    try broadcastBinary(f32, .sub, out, a, b);
+    try std.testing.expectEqual(@as(f32, -1), out.get2(0, 0));
+    try std.testing.expectEqual(@as(f32, -2), out.get2(1, 2));
+
+    try broadcastBinary(f32, .mul, out, a, b);
+    try std.testing.expectEqual(@as(f32, 2), out.get2(0, 0));
+    try std.testing.expectEqual(@as(f32, 48), out.get2(1, 2));
+
+    try broadcastBinary(f32, .div, out, a, b);
+    try std.testing.expectEqual(@as(f32, 0.5), out.get2(0, 0));
+    try std.testing.expectEqual(@as(f32, 0.75), out.get2(1, 2));
+
+    // Non-contiguous 3D input via permute.
+    var c = try M.alloc(allocator, &.{ 2, 1, 3 });
+    defer c.deinit(allocator);
+    @memcpy(c.data, &[_]f32{ 1, 2, 3, 10, 20, 30 });
+    const cp = c.permute(&.{ 1, 2, 0 }); // [1, 3, 2]
+    var d = try M.full(allocator, &.{ 1, 3, 2 }, 2.0);
+    defer d.deinit(allocator);
+    var r = try M.zeros(allocator, &.{ 1, 3, 2 });
+    defer r.deinit(allocator);
+    try broadcastBinary(f32, .add, r, cp, d);
+    try std.testing.expectEqual(@as(f32, 12), r.get3(0, 0, 1));
+    try std.testing.expectEqual(@as(f32, 32), r.get3(0, 2, 1));
+
+    // Incompatible shapes surface the broadcast error.
+    var bad = try M.zeros(allocator, &.{ 2, 2 });
+    defer bad.deinit(allocator);
+    try std.testing.expectError(error.IncompatibleBroadcastShape, broadcastBinary(f32, .add, bad, a, b));
 }

@@ -321,3 +321,36 @@ test "DecisionTreeClassifier & Regressor Context API" {
     try reg.fit(xr, &yr);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), try reg.score(xr, &yr), 1e-6);
 }
+
+test "DecisionTree depth limits and predictInto" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
+    defer ctx.destroy();
+
+    var x_data = [_]f32{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    const y = [_]u32{ 0, 0, 0, 0, 1, 1, 1, 1 };
+    const x = ctx.tensor(&.{ 8, 1 }, &x_data);
+
+    // A depth-0 stump can only predict one class -> not perfect.
+    var stump = DecisionTreeClassifier.init(ctx, .{ .max_depth = 0 });
+    defer stump.deinit();
+    try stump.fit(x, &y);
+    try std.testing.expect((try stump.score(x, &y)) <= 0.5);
+
+    var full = DecisionTreeClassifier.init(ctx, .{ .max_depth = 8 });
+    defer full.deinit();
+    try full.fit(x, &y);
+    var out: [8]u32 = undefined;
+    full.predictInto(x, &out);
+    try std.testing.expectEqualSlices(u32, &y, &out);
+
+    // Regressor on a step function.
+    var xr_data = [_]f32{ 0, 0.1, 0.2, 5, 5.1, 5.2 };
+    const yr = [_]f32{ -1, -1, -1, 1, 1, 1 };
+    const xr = ctx.tensor(&.{ 6, 1 }, &xr_data);
+    var reg = DecisionTreeRegressor.init(ctx, .{ .max_depth = 3 });
+    defer reg.deinit();
+    try reg.fit(xr, &yr);
+    const preds = try reg.predict(xr);
+    defer ctx.free(preds);
+    for (preds, yr) |got, exp| try std.testing.expectApproxEqAbs(exp, got, 1e-6);
+}

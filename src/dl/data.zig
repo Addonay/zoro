@@ -87,3 +87,57 @@ pub fn DataLoader(comptime LabelT: type) type {
         }
     };
 }
+
+test "DataLoader batch sizes, drop_last, and shuffle coverage" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 4 });
+    defer ctx.destroy();
+
+    var x_data: [10 * 2]f32 = undefined;
+    var y: [10]u32 = undefined;
+    for (0..10) |i| {
+        x_data[2 * i] = @floatFromInt(i);
+        x_data[2 * i + 1] = @as(f32, @floatFromInt(i)) + 0.5;
+        y[i] = @intCast(i);
+    }
+    const features = ctx.tensor(&.{ 10, 2 }, &x_data);
+
+    var dl = try DataLoader(u32).init(ctx, features, &y, .{ .batch_size = 4 });
+    defer dl.deinit();
+    try std.testing.expectEqual(@as(usize, 3), dl.numBatches());
+
+    dl.reset(false);
+    var sizes: [3]usize = undefined;
+    var bi: usize = 0;
+    var total: usize = 0;
+    while (dl.next()) |batch| {
+        sizes[bi] = batch.y.len;
+        try std.testing.expectEqual(@as(usize, batch.y.len), batch.x.rows());
+        // Labels align with the feature rows in the reused batch buffer.
+        for (0..batch.y.len) |r| {
+            try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(batch.y[r])), batch.x.get2(r, 0), 1e-6);
+        }
+        total += batch.y.len;
+        bi += 1;
+    }
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 4, 4, 2 }, &sizes);
+    try std.testing.expectEqual(@as(usize, 10), total);
+
+    var dl_drop = try DataLoader(u32).init(ctx, features, &y, .{ .batch_size = 4, .drop_last = true });
+    defer dl_drop.deinit();
+    try std.testing.expectEqual(@as(usize, 2), dl_drop.numBatches());
+    dl_drop.reset(false);
+    var batches: usize = 0;
+    while (dl_drop.next()) |_| batches += 1;
+    try std.testing.expectEqual(@as(usize, 2), batches);
+
+    // Shuffled epoch still visits every sample exactly once.
+    dl.reset(true);
+    var seen: [10]bool = @splat(false);
+    while (dl.next()) |batch| {
+        for (batch.y) |lbl| {
+            try std.testing.expect(!seen[lbl]);
+            seen[lbl] = true;
+        }
+    }
+    for (seen) |s| try std.testing.expect(s);
+}

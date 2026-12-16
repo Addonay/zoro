@@ -111,3 +111,37 @@ test "csv.parse loads features, target column, and NaN missing cells" {
     try std.testing.expect(std.math.isNan(ds.x.get2(2, 1)));
     try std.testing.expectEqualSlices(f32, &[_]f32{ 10, 20, 30 }, ds.y);
 }
+
+test "csv.parse without header or target keeps every column" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
+    defer ctx.destroy();
+
+    const ds = try parse(ctx, "1,2,3\n4.5,5,6\n", .{ .has_header = false });
+    defer ds.deinit();
+    try std.testing.expectEqual(@as(usize, 2), ds.x.rows());
+    try std.testing.expectEqual(@as(usize, 3), ds.x.cols());
+    try std.testing.expectEqual(@as(usize, 0), ds.y.len);
+    try std.testing.expectEqual(@as(f32, 4.5), ds.x.get2(1, 0));
+
+    // Custom delimiters and blank lines are handled.
+    const semi = try parse(ctx, "1;2\n\n3;4\n", .{ .has_header = false, .delimiter = ';' });
+    defer semi.deinit();
+    try std.testing.expectEqual(@as(usize, 2), semi.x.rows());
+    try std.testing.expectEqual(@as(f32, 3), semi.x.get2(1, 0));
+
+    // Quoted cells and case-insensitive NA/NaN/Null markers become NaN.
+    const quoted = try parse(ctx, "\"1\",\"NA\"\n2,null\n", .{ .has_header = false });
+    defer quoted.deinit();
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), quoted.x.get2(0, 0), 1e-6);
+    try std.testing.expect(std.math.isNan(quoted.x.get2(0, 1)));
+    try std.testing.expect(std.math.isNan(quoted.x.get2(1, 1)));
+}
+
+test "csv.parse surfaces malformed input errors" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
+    defer ctx.destroy();
+
+    try std.testing.expectError(error.InconsistentCsvColumns, parse(ctx, "1,2\n3\n", .{ .has_header = false }));
+    try std.testing.expectError(error.EmptyCsv, parse(ctx, "a,b\n", .{ .has_header = true }));
+    try std.testing.expectError(error.InvalidCharacter, parse(ctx, "a,b\nx,2\n", .{ .has_header = true }));
+}

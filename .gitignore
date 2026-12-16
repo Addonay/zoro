@@ -2,3 +2,4 @@
 zig-out/
 data/
 *.bin
+output.txt

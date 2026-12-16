@@ -94,3 +94,42 @@ test "ml metrics" {
     const cp = [_]u32{ 0, 1, 1, 1 };
     try std.testing.expectApproxEqAbs(@as(f32, 0.75), accuracy(&ct, &cp), 1e-6);
 }
+
+test "ml regression metrics match hand-computed values" {
+    const yt = [_]f32{ 3, -0.5, 2, 7 };
+    const yp = [_]f32{ 2.5, 0.0, 2, 8 };
+
+    // errors: 0.5, 0.5, 0, -1 -> squared: 0.25+0.25+0+1 = 1.5 / 4
+    try std.testing.expectApproxEqAbs(@as(f32, 0.375), mse(&yt, &yp), 1e-6);
+    try std.testing.expectApproxEqAbs(@sqrt(@as(f32, 0.375)), rmse(&yt, &yp), 1e-6);
+    // absolute errors: 0.5 + 0.5 + 0 + 1 = 2 / 4
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), mae(&yt, &yp), 1e-6);
+    try std.testing.expect(r2Score(&yt, &yp) > 0.9 and r2Score(&yt, &yp) < 1.0);
+
+    // Constant target: perfect prediction -> 1, otherwise 0.
+    const const_true = [_]f32{ 2, 2, 2 };
+    try std.testing.expectEqual(@as(f32, 1.0), r2Score(&const_true, &[_]f32{ 2, 2, 2 }));
+    try std.testing.expectEqual(@as(f32, 0.0), r2Score(&const_true, &[_]f32{ 1, 2, 3 }));
+}
+
+test "ml classification metrics: accuracy, logLoss, confusionMatrix, macroF1" {
+    const yt = [_]u32{ 0, 1, 2, 2 };
+    const yp = [_]u32{ 0, 2, 2, 2 };
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), accuracy(&yt, &yp), 1e-6);
+
+    var cm: [9]usize = undefined;
+    confusionMatrix(&yt, &yp, 3, &cm);
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 0, 0, 0, 0, 1, 0, 0, 2 }, &cm);
+
+    // probs [n * 3]: one-hot-ish with confidence 0.5 on the true class, 0.25 elsewhere
+    const probs = [_]f32{ 0.5, 0.25, 0.25, 0.25, 0.5, 0.25, 0.25, 0.25, 0.5, 0.5, 0.25, 0.25 };
+    const expected_ll = -@log(@as(f32, 0.5));
+    try std.testing.expectApproxEqAbs(expected_ll, logLoss(&probs, &[_]u32{ 0, 1, 2, 0 }, 3), 1e-6);
+
+    const f1 = try macroF1(std.testing.allocator, &yt, &yp, 3);
+    try std.testing.expect(f1 > 0.0 and f1 <= 1.0);
+
+    // Perfect predictions -> macro F1 == 1.
+    const perfect = try macroF1(std.testing.allocator, &yt, &yt, 3);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), perfect, 1e-6);
+}

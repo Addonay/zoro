@@ -118,3 +118,29 @@ test "Pipeline chains StandardScaler -> PCA -> LogisticRegression seamlessly" {
     try std.testing.expectEqualSlices(u32, &y, preds);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), try pipe.score(x, &y), 1e-6);
 }
+
+test "Pipeline(LinearRegression) standardizes features and predicts" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 6 });
+    defer ctx.destroy();
+    const LinearRegression = @import("linear.zig").LinearRegression;
+
+    var data: [16]f32 = undefined;
+    var y: [8]f32 = undefined;
+    for (0..8) |i| {
+        const f = @as(f32, @floatFromInt(i));
+        data[2 * i] = f * 3.0 + 100.0; // large offset stresses the scaler
+        data[2 * i + 1] = f - 4.0;
+        y[i] = 2.0 * data[2 * i] - 3.0 * data[2 * i + 1] + 1.0;
+    }
+    const x = ctx.tensor(&.{ 8, 2 }, &data);
+
+    var pipe = Pipeline(LinearRegression).init(ctx, .{ .estimator = .{ .alpha = 1e-4 } });
+    defer pipe.deinit();
+    try pipe.fit(x, &y);
+    try std.testing.expect((try pipe.score(x, &y)) > 0.999);
+
+    const preds = try pipe.predict(x);
+    defer ctx.free(preds);
+    try std.testing.expectEqual(@as(usize, 8), preds.len);
+    for (preds, y) |got, exp| try std.testing.expectApproxEqAbs(exp, got, 1e-1);
+}

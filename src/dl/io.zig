@@ -71,3 +71,98 @@ fn appendInt(list: *std.ArrayList(u8), allocator: std.mem.Allocator, comptime T:
     std.mem.writeInt(T, &buf, value, .little);
     try list.appendSlice(allocator, &buf);
 }
+
+test "binary checkpoint round-trip, count/size mismatches, and corrupt headers" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
+    defer ctx.destroy();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(ctx.allocator, ".zig-cache/tmp/{s}/params.bin", .{tmp.sub_path});
+    defer ctx.allocator.free(path);
+
+    var p1 = try ag.Param.init(ctx, &.{ 2, 3 });
+    defer p1.deinit();
+    var p2 = try ag.Param.init(ctx, &.{4});
+    defer p2.deinit();
+    for (p1.data.data, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.25 - 1.0;
+    @memcpy(p2.data.data, &[_]f32{ 9, -8, 7, -6 });
+
+    try saveParams(io, ctx, path, &.{ &p1, &p2 });
+
+    const p1_before = try ctx.allocator.dupe(f32, p1.data.data);
+    defer ctx.allocator.free(p1_before);
+    p1.data.fill(0);
+    p2.data.fill(0);
+    try loadParams(io, ctx, path, &.{ &p1, &p2 });
+    try std.testing.expectEqualSlices(f32, p1_before, p1.data.data);
+    try std.testing.expectEqualSlices(f32, &[_]f32{ 9, -8, 7, -6 }, p2.data.data);
+
+    // Wrong parameter count.
+    try std.testing.expectError(error.ParameterCountMismatch, loadParams(io, ctx, path, &.{&p1}));
+
+    // Wrong tensor size.
+    var p3 = try ag.Param.init(ctx, &.{7});
+    defer p3.deinit();
+    try std.testing.expectError(error.ShapeMismatch, loadParams(io, ctx, path, &.{ &p3, &p2 }));
+
+    // Not a checkpoint at all.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "nope" });
+    try std.testing.expectError(error.InvalidCheckpoint, loadParams(io, ctx, path, &.{ &p1, &p2 }));
+
+    // Correct magic but unsupported format version.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(ctx.allocator);
+        try buf.appendSlice(ctx.allocator, "ZORO");
+        try appendInt(&buf, ctx.allocator, u32, 99);
+        try appendInt(&buf, ctx.allocator, u32, 2);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = buf.items });
+        try std.testing.expectError(error.UnsupportedCheckpointVersion, loadParams(io, ctx, path, &.{ &p1, &p2 }));
+    }
+
+    // Valid header but missing tensor payload.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(ctx.allocator);
+        try buf.appendSlice(ctx.allocator, "ZORO");
+        try appendInt(&buf, ctx.allocator, u32, 1);
+        try appendInt(&buf, ctx.allocator, u32, 2);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = buf.items });
+        try std.testing.expectError(error.TruncatedCheckpoint, loadParams(io, ctx, path, &.{ &p1, &p2 }));
+    }
+}
+
+test "saveModel/loadModel round-trip through comptime reflection" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 9 });
+    defer ctx.destroy();
+    const io = std.testing.io;
+    const nn = @import("nn.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(ctx.allocator, ".zig-cache/tmp/{s}/model.bin", .{tmp.sub_path});
+    defer ctx.allocator.free(path);
+
+    const Model = struct { fc: nn.Linear, norm: nn.RMSNorm };
+    var model = Model{
+        .fc = try nn.Linear.init(ctx, 3, 2, .{}),
+        .norm = try nn.RMSNorm.init(ctx, 2, .{}),
+    };
+    defer model.fc.deinit();
+    defer model.norm.deinit();
+
+    const w_before = try ctx.allocator.dupe(f32, model.fc.w.data.data);
+    defer ctx.allocator.free(w_before);
+    const gamma_before = try ctx.allocator.dupe(f32, model.norm.gamma.data.data);
+    defer ctx.allocator.free(gamma_before);
+
+    try saveModel(io, ctx, path, &model);
+    model.fc.w.data.fill(0);
+    model.norm.gamma.data.fill(0);
+    try loadModel(io, ctx, path, &model);
+
+    try std.testing.expectEqualSlices(f32, w_before, model.fc.w.data.data);
+    try std.testing.expectEqualSlices(f32, gamma_before, model.norm.gamma.data.data);
+}

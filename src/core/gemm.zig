@@ -688,3 +688,204 @@ test "BLIS packed gemm matches reference on large non-multiple dimensions and tr
         try std.testing.expectApproxEqAbs(exp, got, 1e-3);
     }
 }
+
+fn naiveMatmul(comptime T: type, dest: Tensor(T), a: Tensor(T), b: Tensor(T)) void {
+    for (0..dest.rows()) |i| {
+        for (0..dest.cols()) |j| {
+            var sum: T = 0;
+            for (0..a.cols()) |k| sum += a.get2(i, k) * b.get2(k, j);
+            dest.at2(i, j).* = sum;
+        }
+    }
+}
+
+test "gemm tiny/odd shapes match naive reference (f32 and f64)" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(7);
+    const rng = prng.random();
+
+    const cases = [_][3]usize{
+        .{ 1, 1, 1 },
+        .{ 3, 5, 7 },
+        .{ 9, 8, 17 },
+        .{ 13, 3, 2 },
+        .{ 17, 33, 19 },
+    };
+
+    inline for (.{ f32, f64 }) |T| {
+        for (cases) |dims| {
+            const M = dims[0];
+            const K = dims[1];
+            const N = dims[2];
+            var a = try Tensor(T).randUniform(allocator, &.{ M, K }, rng, -1, 1);
+            defer a.deinit(allocator);
+            var b = try Tensor(T).randUniform(allocator, &.{ K, N }, rng, -1, 1);
+            defer b.deinit(allocator);
+            var c = try Tensor(T).zeros(allocator, &.{ M, N });
+            defer c.deinit(allocator);
+            var expected = try Tensor(T).zeros(allocator, &.{ M, N });
+            defer expected.deinit(allocator);
+
+            naiveMatmul(T, expected, a, b);
+            gemm(T, c, a, b, null);
+            for (c.data, expected.data) |got, exp| {
+                try std.testing.expectApproxEqAbs(exp, got, if (T == f32) 1e-4 else 1e-10);
+            }
+        }
+    }
+}
+
+test "gemm on large dimensions with SpinPool and transposed operands" {
+    const allocator = std.testing.allocator;
+    const Mat = Tensor(f32);
+    const M = 61;
+    const K = 290;
+    const N = 37;
+
+    var prng_a = std.Random.DefaultPrng.init(1);
+    var prng_b = std.Random.DefaultPrng.init(2);
+    var a = try Mat.randUniform(allocator, &.{ M, K }, prng_a.random(), -0.5, 0.5);
+    defer a.deinit(allocator);
+    var b = try Mat.randUniform(allocator, &.{ K, N }, prng_b.random(), -0.5, 0.5);
+    defer b.deinit(allocator);
+    var expected = try Mat.zeros(allocator, &.{ M, N });
+    defer expected.deinit(allocator);
+    naiveMatmul(f32, expected, a, b);
+
+    var pool: SpinPool = .{};
+    try pool.init(3);
+    defer pool.deinit();
+
+    var c = try Mat.zeros(allocator, &.{ M, N });
+    defer c.deinit(allocator);
+    gemm(f32, c, a, b, &pool);
+    for (c.data, expected.data) |got, exp| try std.testing.expectApproxEqAbs(exp, got, 1e-2);
+
+    // accumulate into an existing result
+    gemmAccum(f32, c, a, b, &pool);
+    for (c.data, expected.data) |got, exp| try std.testing.expectApproxEqAbs(exp * 2.0, got, 2e-2);
+
+    // Transposed B operand
+    var b_t = try Mat.alloc(allocator, &.{ N, K });
+    defer b_t.deinit(allocator);
+    b_t.copyFrom(b.transpose2d());
+    var c_tb = try Mat.zeros(allocator, &.{ M, N });
+    defer c_tb.deinit(allocator);
+    gemm(f32, c_tb, a, b_t.transpose2d(), &pool);
+    for (c_tb.data, expected.data) |got, exp| try std.testing.expectApproxEqAbs(exp, got, 1e-2);
+}
+
+test "batchedGemm 3D and 4D with batch broadcasting" {
+    const allocator = std.testing.allocator;
+    const Mat = Tensor(f32);
+    var prng = std.Random.DefaultPrng.init(21);
+    const rng = prng.random();
+
+    // 3D: [B=3, M=4, K=5] @ [B=3, K=5, N=6]
+    {
+        const B, const M, const K, const N = .{ 3, 4, 5, 6 };
+        var a = try Mat.randUniform(allocator, &.{ B, M, K }, rng, -1, 1);
+        defer a.deinit(allocator);
+        var b = try Mat.randUniform(allocator, &.{ B, K, N }, rng, -1, 1);
+        defer b.deinit(allocator);
+        var c = try Mat.zeros(allocator, &.{ B, M, N });
+        defer c.deinit(allocator);
+        batchedGemm(f32, false, c, a, b, null);
+
+        for (0..B) |bi| {
+            for (0..M) |i| {
+                for (0..N) |j| {
+                    var sum: f32 = 0;
+                    for (0..K) |k| sum += a.get3(bi, i, k) * b.get3(bi, k, j);
+                    try std.testing.expectApproxEqAbs(sum, c.get3(bi, i, j), 1e-4);
+                }
+            }
+        }
+    }
+
+    // 4D with broadcast batch dim on A: [1, H=2, M=2, K=3] @ [B=2, H=2, K=3, N=2]
+    {
+        const B, const H, const M, const K, const N = .{ 2, 2, 2, 3, 2 };
+        var a = try Mat.randUniform(allocator, &.{ 1, H, M, K }, rng, -1, 1);
+        defer a.deinit(allocator);
+        var b = try Mat.randUniform(allocator, &.{ B, H, K, N }, rng, -1, 1);
+        defer b.deinit(allocator);
+        var c = try Mat.zeros(allocator, &.{ B, H, M, N });
+        defer c.deinit(allocator);
+        batchedGemm(f32, false, c, a, b, null);
+
+        for (0..B) |bi| {
+            for (0..H) |hi| {
+                for (0..M) |i| {
+                    for (0..N) |j| {
+                        var sum: f32 = 0;
+                        for (0..K) |k| sum += a.get4(0, hi, i, k) * b.get4(bi, hi, k, j);
+                        try std.testing.expectApproxEqAbs(sum, c.get4(bi, hi, i, j), 1e-4);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "gemmDirectRows computes a row sub-range only" {
+    const allocator = std.testing.allocator;
+    const Mat = Tensor(f32);
+    const M = 10;
+    const K = 7;
+    const N = 9;
+
+    var prng_g = std.Random.DefaultPrng.init(8);
+    var a = try Mat.randUniform(allocator, &.{ M, K }, prng_g.random(), -1, 1);
+    defer a.deinit(allocator);
+    var prng_h = std.Random.DefaultPrng.init(9);
+    var b = try Mat.randUniform(allocator, &.{ K, N }, prng_h.random(), -1, 1);
+    defer b.deinit(allocator);
+    var c = try Mat.full(allocator, &.{ M, N }, 123.0);
+    defer c.deinit(allocator);
+    var expected = try Mat.zeros(allocator, &.{ M, N });
+    defer expected.deinit(allocator);
+    naiveMatmul(f32, expected, a, b);
+
+    gemmDirectRows(f32, false, c, a, b, 3, 8);
+    for (0..M) |i| {
+        for (0..N) |j| {
+            if (i >= 3 and i < 8) {
+                try std.testing.expectApproxEqAbs(expected.get2(i, j), c.get2(i, j), 1e-4);
+            } else {
+                try std.testing.expectEqual(@as(f32, 123.0), c.get2(i, j));
+            }
+        }
+    }
+}
+
+test "gemm into a non-contiguous (transposed) destination matches naive" {
+    const allocator = std.testing.allocator;
+    const Mat = Tensor(f32);
+    const M = 6;
+    const K = 5;
+    const N = 7;
+
+    var prng = std.Random.DefaultPrng.init(31);
+    const rng = prng.random();
+    var a = try Mat.randUniform(allocator, &.{ M, K }, rng, -1, 1);
+    defer a.deinit(allocator);
+    var b = try Mat.randUniform(allocator, &.{ K, N }, rng, -1, 1);
+    defer b.deinit(allocator);
+
+    // Destination is a transposed view: [M, N] with colStride != 1 -> direct path.
+    var backing = try Mat.zeros(allocator, &.{ N, M });
+    defer backing.deinit(allocator);
+    const dest = backing.transpose2d();
+    try std.testing.expect(dest.colStride() != 1);
+
+    gemm(f32, dest, a, b, null);
+
+    for (0..M) |i| {
+        for (0..N) |j| {
+            var expected: f32 = 0;
+            for (0..K) |k| expected += a.get2(i, k) * b.get2(k, j);
+            try std.testing.expectApproxEqAbs(expected, dest.get2(i, j), 1e-4);
+        }
+    }
+}
