@@ -1,6 +1,4 @@
-//! GAP DETECTOR: `zoro.ml.OneHotEncoder` does not exist yet.
-//! `zig build missing` asserts this file still fails to compile.
-
+//! Categorical One-Hot encoding & inverse decoding (`zoro.ml.OneHotEncoder`).
 const std = @import("std");
 const zoro = @import("zoro");
 

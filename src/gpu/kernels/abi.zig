@@ -74,3 +74,35 @@ pub const OptimPush = extern struct {
     corr1: f32,
     corr2: f32,
 };
+
+pub const NnOp = enum(u32) {
+    layer_norm_stats = 0, // buf0=x, buf1=x_hat, buf2=inv_std; p0=rows, p1=cols, f0=eps
+    layer_norm_affine = 1, // buf0=x_hat, buf1=gamma, buf2=beta, buf3=out; p0=rows, p1=cols
+    layer_norm_bwd_x = 2, // buf0=x, buf1=gamma, buf2=d_out, buf3=d_x; p0=rows, p1=cols, f0=eps
+    layer_norm_bwd_gb = 3, // buf0=x_hat, buf1=d_out, buf2=d_gamma, buf3=d_beta; p0=rows, p1=cols
+    rms_norm_fwd = 4, // buf0=x, buf1=gamma, buf2=out, buf3=inv_rms; p0=rows, p1=cols, f0=eps
+    rms_norm_bwd_x = 5, // buf0=x, buf1=gamma, buf2=d_out, buf3=d_x; p0=rows, p1=cols, f0=eps
+    rms_norm_bwd_g = 6, // buf0=x, buf1=inv_rms, buf2=d_out, buf3=d_gamma; p0=rows, p1=cols
+    embedding_fwd = 7, // buf0=table, buf1=ids, buf2=out; p0=seq_len, p1=dim, p2=ids_off
+    embedding_bwd = 8, // buf0=ids, buf1=d_out, buf2=d_table; p0=seq_len, p1=dim, p2=ids_off
+    im2col_2d = 9, // buf0=x, buf1=cols; p0=N, p1=C_in, p2=H, p3=W, p4=kH, p5=kW, p6=stride, p7=pad, p8=x_off
+    col2im_2d = 10, // buf0=dcols, buf1=dx; p0=N, p1=C_in, p2=H, p3=W, p4=kH, p5=kW, p6=stride, p7=pad
+    nchw_from_gemm_bias = 11, // buf0=gemm_out, buf1=bias, buf2=out_nchw; p0=N, p1=C_out, p2=spatial
+    nchw_grad_to_gemm = 12, // buf0=dout_nchw, buf1=dout_2d; p0=N, p1=C_out, p2=spatial
+    max_pool2d_fwd = 13, // buf0=x, buf1=out, buf2=argmax; p0=NC, p1=H, p2=W, p3=k, p4=stride
+    max_pool2d_bwd = 14, // buf0=d_out, buf1=argmax, buf2=d_x; p0=NC, p1=H, p2=W, p3=k, p4=stride
+};
+
+pub const NnPush = extern struct {
+    op: u32,
+    p0: u32 = 0,
+    p1: u32 = 0,
+    p2: u32 = 0,
+    p3: u32 = 0,
+    p4: u32 = 0,
+    p5: u32 = 0,
+    p6: u32 = 0,
+    p7: u32 = 0,
+    p8: u32 = 0,
+    f0: f32 = 0.0,
+};

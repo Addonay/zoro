@@ -15,7 +15,7 @@ pub const PCA = struct {
     ctx: *Context,
     opts: Options,
     mean: []f32 = &.{},
-    components: Mat = undefined,
+    components: Mat = Mat.empty,
     explained_variance: []f32 = &.{},
     explained_variance_ratio: []f32 = &.{},
     fitted: bool = false,

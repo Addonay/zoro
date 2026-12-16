@@ -212,6 +212,182 @@ pub fn inferClasses(y: []const u32, explicit: ?usize) usize {
     return @max(2, @as(usize, max_lbl) + 1);
 }
 
+/// Encodes integer class labels `[N]` into dense one-hot matrices `[N, C]` and back.
+pub const OneHotEncoder = struct {
+    pub const Options = struct {
+        /// Number of categories (`null` infers `max(labels) + 1` during `fit`).
+        num_categories: ?usize = null,
+    };
+
+    ctx: *Context,
+    opts: Options,
+    n_categories: usize = 0,
+
+    pub fn init(ctx: *Context, opts: Options) OneHotEncoder {
+        return .{ .ctx = ctx, .opts = opts, .n_categories = opts.num_categories orelse 0 };
+    }
+
+    pub fn deinit(_: *OneHotEncoder) void {}
+
+    pub fn numCategories(self: OneHotEncoder) usize {
+        return self.n_categories;
+    }
+
+    pub fn fit(self: *OneHotEncoder, labels: []const u32) void {
+        if (self.opts.num_categories) |c| {
+            self.n_categories = c;
+            return;
+        }
+        var max_lbl: u32 = 0;
+        for (labels) |l| max_lbl = @max(max_lbl, l);
+        self.n_categories = if (labels.len == 0) 0 else @as(usize, max_lbl) + 1;
+    }
+
+    pub fn transform(self: OneHotEncoder, labels: []const u32) !Mat {
+        std.debug.assert(self.n_categories > 0);
+        const out = try Mat.zeros(self.ctx.allocator, &.{ labels.len, self.n_categories });
+        for (labels, 0..) |lbl, i| {
+            if (lbl >= self.n_categories) {
+                out.deinit(self.ctx.allocator);
+                return error.CategoryOutOfRange;
+            }
+            out.at2(i, lbl).* = 1.0;
+        }
+        return out;
+    }
+
+    pub fn fitTransform(self: *OneHotEncoder, labels: []const u32) !Mat {
+        self.fit(labels);
+        return self.transform(labels);
+    }
+
+    pub fn inverseTransform(self: OneHotEncoder, onehot: Mat) ![]u32 {
+        std.debug.assert(onehot.rank == 2 and onehot.isContiguous());
+        const out = try self.ctx.allocator.alloc(u32, onehot.rows());
+        for (0..onehot.rows()) |i| {
+            const row = onehot.rowSlice(i);
+            var best_j: usize = 0;
+            var best_v: f32 = row[0];
+            for (1..row.len) |j| {
+                if (row[j] > best_v) {
+                    best_v = row[j];
+                    best_j = j;
+                }
+            }
+            out[i] = @intCast(best_j);
+        }
+        return out;
+    }
+};
+
+/// Generates polynomial & interaction feature expansions up to arbitrary degree `d`.
+/// For example with `degree=2, include_bias=false`: `[a, b] -> [a, b, a^2, a*b, b^2]`.
+pub const PolynomialFeatures = struct {
+    pub const Options = struct {
+        degree: usize = 2,
+        include_bias: bool = true,
+        interaction_only: bool = false,
+    };
+
+    ctx: *Context,
+    opts: Options,
+    in_features: usize = 0,
+    out_features: usize = 0,
+    /// Flattened exponent tuples `[out_features * in_features]` describing each output monomial.
+    powers: []u16 = &.{},
+
+    pub fn init(ctx: *Context, opts: Options) PolynomialFeatures {
+        std.debug.assert(opts.degree >= 1);
+        return .{ .ctx = ctx, .opts = opts };
+    }
+
+    pub fn deinit(self: *PolynomialFeatures) void {
+        if (self.powers.len > 0) self.ctx.allocator.free(self.powers);
+        self.powers = &.{};
+        self.in_features = 0;
+        self.out_features = 0;
+    }
+
+    pub fn degree(self: PolynomialFeatures) usize {
+        return self.opts.degree;
+    }
+
+    pub fn numOutputFeatures(self: PolynomialFeatures) usize {
+        return self.out_features;
+    }
+
+    fn genCombos(
+        alloc: std.mem.Allocator,
+        list: *std.ArrayList(u16),
+        cur: []u16,
+        start_feat: usize,
+        remaining_deg: usize,
+        interaction_only: bool,
+    ) !void {
+        if (remaining_deg == 0) {
+            try list.appendSlice(alloc, cur);
+            return;
+        }
+        for (start_feat..cur.len) |f| {
+            cur[f] += 1;
+            const next_start = if (interaction_only) f + 1 else f;
+            try genCombos(alloc, list, cur, next_start, remaining_deg - 1, interaction_only);
+            cur[f] -= 1;
+        }
+    }
+
+    pub fn fit(self: *PolynomialFeatures, x: Mat) !void {
+        std.debug.assert(x.rank == 2 and x.cols() > 0);
+        self.deinit();
+
+        const alloc = self.ctx.allocator;
+        const d = x.cols();
+        self.in_features = d;
+
+        var list: std.ArrayList(u16) = .empty;
+        errdefer list.deinit(alloc);
+        const cur = try alloc.alloc(u16, d);
+        defer alloc.free(cur);
+        @memset(cur, 0);
+
+        const start_deg: usize = if (self.opts.include_bias) 0 else 1;
+        for (start_deg..self.opts.degree + 1) |deg| {
+            try genCombos(alloc, &list, cur, 0, deg, self.opts.interaction_only);
+        }
+
+        self.powers = try list.toOwnedSlice(alloc);
+        self.out_features = self.powers.len / d;
+    }
+
+    pub fn transform(self: PolynomialFeatures, x: Mat) !Mat {
+        std.debug.assert(x.rank == 2 and x.isContiguous() and x.cols() == self.in_features and self.out_features > 0);
+        const n = x.rows();
+        const d = self.in_features;
+        const m = self.out_features;
+        const out = try Mat.alloc(self.ctx.allocator, &.{ n, m });
+
+        for (0..n) |i| {
+            const src = x.rowSlice(i);
+            const dst = out.rowSlice(i);
+            for (0..m) |col| {
+                const exp_row = self.powers[col * d .. (col + 1) * d];
+                var prod: f32 = 1.0;
+                for (0..d) |f| {
+                    var e = exp_row[f];
+                    while (e > 0) : (e -= 1) prod *= src[f];
+                }
+                dst[col] = prod;
+            }
+        }
+        return out;
+    }
+
+    pub fn fitTransform(self: *PolynomialFeatures, x: Mat) !Mat {
+        try self.fit(x);
+        return self.transform(x);
+    }
+};
+
 test "StandardScaler round-trip" {
     const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
     defer ctx.destroy();
@@ -300,4 +476,44 @@ test "inferClasses derives class counts from labels" {
     try std.testing.expectEqual(@as(usize, 4), inferClasses(&[_]u32{ 0, 3, 1 }, null));
     try std.testing.expectEqual(@as(usize, 2), inferClasses(&[_]u32{ 0, 0 }, null));
     try std.testing.expectEqual(@as(usize, 2), inferClasses(&[_]u32{}, null));
+}
+
+test "OneHotEncoder round-trip and auto category inference" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
+    defer ctx.destroy();
+
+    const labels = [_]u32{ 0, 2, 1, 2, 0 };
+    var enc = OneHotEncoder.init(ctx, .{});
+    defer enc.deinit();
+
+    const oh = try enc.fitTransform(&labels);
+    defer ctx.freeTensor(oh);
+    try std.testing.expectEqual(@as(usize, 3), enc.numCategories());
+    try std.testing.expectEqualSlices(usize, &.{ 5, 3 }, oh.dims());
+    try std.testing.expectEqual(@as(f32, 1.0), oh.get2(1, 2));
+    try std.testing.expectEqual(@as(f32, 0.0), oh.get2(1, 0));
+
+    const decoded = try enc.inverseTransform(oh);
+    defer ctx.free(decoded);
+    try std.testing.expectEqualSlices(u32, &labels, decoded);
+}
+
+test "PolynomialFeatures degree 2 expansion with and without bias" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
+    defer ctx.destroy();
+
+    var x_data = [_]f32{ 2, 3, -1, 4 };
+    const x = ctx.tensor(&.{ 2, 2 }, &x_data);
+
+    var poly = PolynomialFeatures.init(ctx, .{ .degree = 2, .include_bias = false });
+    defer poly.deinit();
+
+    const xp = try poly.fitTransform(x);
+    defer ctx.freeTensor(xp);
+    try std.testing.expectEqual(@as(usize, 2), poly.degree());
+    try std.testing.expectEqual(@as(usize, 5), xp.cols());
+    // [a, b] = [2, 3] -> [2, 3, 4, 6, 9]
+    try std.testing.expectEqualSlices(f32, &[_]f32{ 2, 3, 4, 6, 9 }, xp.rowSlice(0));
+    // [-1, 4] -> [-1, 4, 1, -4, 16]
+    try std.testing.expectEqualSlices(f32, &[_]f32{ -1, 4, 1, -4, 16 }, xp.rowSlice(1));
 }

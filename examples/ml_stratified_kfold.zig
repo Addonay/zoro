@@ -1,6 +1,4 @@
-//! GAP DETECTOR: `zoro.ml.StratifiedKFold` does not exist yet (only plain KFold ships).
-//! `zig build missing` asserts this file still fails to compile.
-
+//! Stratified K-Fold CV (`zoro.ml.StratifiedKFold`) preserving exact class ratios across every fold.
 const std = @import("std");
 const zoro = @import("zoro");
 
@@ -12,7 +10,7 @@ pub fn main(init: std.process.Init) !void {
     var w = std.Io.File.stdout().writer(init.io, &out_buf);
     const out = &w.interface;
 
-    // Imbalanced binary labels: stratification must keep the ratio in every fold.
+    // Imbalanced binary labels (20% positive): stratification preserves exact ratio in every fold.
     var x_data: [40]f32 = undefined;
     var y: [20]u32 = undefined;
     for (0..20) |i| {

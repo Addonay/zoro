@@ -35,6 +35,8 @@ pub const Param = struct {
 
 pub const NodeId = usize;
 
+pub const BagMode = enum { sum, mean, max };
+
 /// Optional external GEMM dispatch hook (e.g., Vulkan GPU backend).
 pub const GemmHook = struct {
     ctx: *anyopaque,
@@ -128,6 +130,25 @@ pub const Var = struct {
         return self.g.wrap(self.g.permute(self.id, order));
     }
 
+    /// Slices columns `[start, start + len)` of a 2D `[N, D]` Var (differentiable).
+    pub fn sliceCols(self: Var, start: usize, len: usize) Var {
+        return self.g.wrap(self.g.sliceCols(self.id, start, len));
+    }
+
+    /// Slices axis 0 `[start, start + len)` of a contiguous Var (differentiable).
+    pub fn sliceAxis0(self: Var, start: usize, len: usize) Var {
+        return self.g.wrap(self.g.sliceAxis0(self.id, start, len));
+    }
+
+    /// Flattens `[N, d1, d2, ...]` -> `[N, d1 * d2 * ...]`.
+    pub fn flatten(self: Var) Var {
+        if (self.g.err != null) return self;
+        const t = self.value();
+        if (t.rank <= 2) return self;
+        const n = t.shape[0];
+        return self.reshape(&.{ n, t.numel() / n });
+    }
+
     pub fn relu(self: Var) Var {
         return self.g.wrap(self.g.relu(self.id));
     }
@@ -209,6 +230,9 @@ const Op = union(enum) {
     scale: struct { x: NodeId, factor: f32 },
     reshape: NodeId,
     permute: struct { x: NodeId, order: [max_rank]usize, rank: usize },
+    slice_cols: struct { x: NodeId, start: usize, len: usize },
+    slice_axis0: struct { x: NodeId, start: usize, len: usize },
+    stack_vars: struct { xs: []const NodeId },
     relu: NodeId,
     leaky_relu: struct { x: NodeId, alpha: f32 },
     gelu: NodeId,
@@ -240,6 +264,23 @@ const Op = union(enum) {
     embedding: struct {
         table: NodeId,
         ids: []const u32,
+    },
+    embedding_bag: struct {
+        table: NodeId,
+        ids: []const u32,
+        offsets: []const u32,
+        mode: BagMode,
+        argmax: []u32, // Used only when mode == .max
+    },
+    conv1d: struct {
+        x: NodeId,
+        weight: NodeId,
+        bias: ?NodeId,
+        cols: Mat,
+        k: usize,
+        stride: usize,
+        padding: usize,
+        dilation: usize,
     },
     conv2d: struct {
         x: NodeId,
@@ -359,6 +400,21 @@ pub const Tape = struct {
     /// Fluent parameter constructor returning `Var`.
     pub fn param(self: *Tape, p: *Param) Var {
         return self.wrap(self.paramNode(p));
+    }
+
+    /// Allocates an arena-backed zero constant leaf `Var` (reclaimed automatically on `reset()`).
+    pub fn zeros(self: *Tape, shape: []const usize) Var {
+        const res = blk: {
+            if (self.err) |e| break :blk @as(anyerror!NodeId, e);
+            const m = Mat.zeros(self.arena.allocator(), shape) catch |e| break :blk @as(anyerror!NodeId, e);
+            break :blk self.inputNode(m);
+        };
+        return self.wrap(res);
+    }
+
+    /// Stacks a slice of equal-shape `Var`s along a new leading axis `0` (`[T, ...]`).
+    pub fn stack(self: *Tape, vars: []const Var) Var {
+        return self.wrap(self.stackNodes(vars));
     }
 
     pub fn value(self: *const Tape, id: NodeId) Mat {
@@ -541,6 +597,60 @@ pub const Tape = struct {
             .permute = .{ .x = x_id, .order = ord_arr, .rank = order.len },
         });
         self.nodes.items[id].data.copyFrom(view);
+        return id;
+    }
+
+    pub fn sliceCols(self: *Tape, x_id: NodeId, start: usize, len: usize) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        std.debug.assert(x.data.rank == 2 and x.data.isContiguous() and start + len <= x.data.cols());
+        const n = x.data.rows();
+        const id = try self.allocNode(&.{ n, len }, x.requires_grad, .{
+            .slice_cols = .{ .x = x_id, .start = start, .len = len },
+        });
+        const out = self.nodes.items[id].data;
+        for (0..n) |i| @memcpy(out.rowSlice(i), x.data.rowSlice(i)[start .. start + len]);
+        return id;
+    }
+
+    pub fn sliceAxis0(self: *Tape, x_id: NodeId, start: usize, len: usize) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        std.debug.assert(x.data.isContiguous() and start + len <= x.data.shape[0]);
+        var out_shape = x.data.shape;
+        out_shape[0] = len;
+        const stride0 = x.data.strides[0];
+        const id = try self.allocNode(out_shape[0..x.data.rank], x.requires_grad, .{
+            .slice_axis0 = .{ .x = x_id, .start = start, .len = len },
+        });
+        const out = self.nodes.items[id].data;
+        @memcpy(out.data, x.data.data[start * stride0 .. (start + len) * stride0]);
+        return id;
+    }
+
+    pub fn stackNodes(self: *Tape, vars: []const Var) !NodeId {
+        if (self.err) |e| return e;
+        std.debug.assert(vars.len > 0);
+        const first = self.nodes.items[vars[0].id];
+        std.debug.assert(first.data.rank < max_rank and first.data.isContiguous());
+        const elem_n = first.data.numel();
+        var out_shape: [max_rank]usize = .{ 1, 1, 1, 1, 1, 1 };
+        out_shape[0] = vars.len;
+        for (0..first.data.rank) |d| out_shape[d + 1] = first.data.shape[d];
+
+        const xs = try self.arena.allocator().alloc(NodeId, vars.len);
+        var req = false;
+        for (vars, 0..) |v, i| {
+            xs[i] = v.id;
+            if (self.nodes.items[v.id].requires_grad) req = true;
+        }
+        const id = try self.allocNode(out_shape[0 .. first.data.rank + 1], req, .{
+            .stack_vars = .{ .xs = xs },
+        });
+        const out = self.nodes.items[id].data;
+        for (xs, 0..) |nid, i| {
+            @memcpy(out.data[i * elem_n .. (i + 1) * elem_n], self.nodes.items[nid].data.data[0..elem_n]);
+        }
         return id;
     }
 
@@ -775,9 +885,117 @@ pub const Tape = struct {
         return id;
     }
 
+    /// Variable-length pooled embedding lookup (`sum`, `mean`, or `max`) over `(ids, offsets)` -> `[offsets.len, D]`.
+    pub fn embeddingBag(self: *Tape, table_id: NodeId, ids: []const u32, offsets: []const u32, mode: BagMode) !NodeId {
+        if (self.err) |e| return e;
+        const table = self.nodes.items[table_id];
+        std.debug.assert(table.data.rank == 2 and table.data.isContiguous() and offsets.len > 0);
+        const d = table.data.cols();
+        const num_bags = offsets.len;
+
+        const argmax: []u32 = if (mode == .max)
+            try self.arena.allocator().alloc(u32, num_bags * d)
+        else
+            &.{};
+
+        const id = try self.allocNode(&.{ num_bags, d }, table.requires_grad, .{
+            .embedding_bag = .{ .table = table_id, .ids = ids, .offsets = offsets, .mode = mode, .argmax = argmax },
+        });
+        const out = self.nodes.items[id].data;
+
+        for (0..num_bags) |b| {
+            const start: usize = offsets[b];
+            const end: usize = if (b + 1 < num_bags) offsets[b + 1] else ids.len;
+            const dst = out.rowSlice(b);
+            if (start >= end) {
+                @memset(dst, 0);
+                continue;
+            }
+            switch (mode) {
+                .sum, .mean => {
+                    @memset(dst, 0);
+                    for (start..end) |pos| ops.axpy(f32, 1.0, table.data.rowSlice(ids[pos]), dst);
+                    if (mode == .mean) {
+                        const inv: f32 = 1.0 / @as(f32, @floatFromInt(end - start));
+                        ops.scaleSlice(f32, dst, dst, inv);
+                    }
+                },
+                .max => {
+                    const first_tok = ids[start];
+                    @memcpy(dst, table.data.rowSlice(first_tok));
+                    for (0..d) |j| argmax[b * d + j] = first_tok;
+                    for (start + 1..end) |pos| {
+                        const tok = ids[pos];
+                        const src = table.data.rowSlice(tok);
+                        for (0..d) |j| {
+                            if (src[j] > dst[j]) {
+                                dst[j] = src[j];
+                                argmax[b * d + j] = tok;
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        return id;
+    }
+
     // ------------------------------------------------------------------------
-    // CNNs: Conv2d, ConvTranspose2d, MaxPool2d, AvgPool2d
+    // CNNs: Conv1d, Conv2d, ConvTranspose2d, MaxPool2d, AvgPool2d
     // ------------------------------------------------------------------------
+
+    /// 1D Convolution over `[N, C_in, L]` with weight `[C_out, C_in, K]`, optional `bias: [C_out]`,
+    /// supporting arbitrary `stride`, `padding`, and `dilation` via GEMM-backed 1D im2col.
+    pub fn conv1d(self: *Tape, x_id: NodeId, weight_id: NodeId, bias_id: ?NodeId, stride: usize, padding: usize, dilation: usize) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const w = self.nodes.items[weight_id];
+        std.debug.assert(x.data.rank == 3 and w.data.rank == 3);
+        const n = x.data.shape[0];
+        const c_in = x.data.shape[1];
+        const len_in = x.data.shape[2];
+        const c_out = w.data.shape[0];
+        const k = w.data.shape[2];
+        const eff_k = dilation * (k - 1) + 1;
+        const out_l = (len_in + 2 * padding - eff_k) / stride + 1;
+        const col_k = c_in * k;
+
+        const cols = try Mat.zeros(self.arena.allocator(), &.{ n * out_l, col_k });
+        for (0..n) |ni| {
+            for (0..out_l) |ol| {
+                const row = cols.rowSlice(ni * out_l + ol);
+                var col_i: usize = 0;
+                for (0..c_in) |ci| {
+                    for (0..k) |fk| {
+                        const il_s: isize = @as(isize, @intCast(ol * stride + fk * dilation)) - @as(isize, @intCast(padding));
+                        if (il_s >= 0 and il_s < @as(isize, @intCast(len_in))) {
+                            row[col_i] = x.data.get3(ni, ci, @intCast(il_s));
+                        }
+                        col_i += 1;
+                    }
+                }
+            }
+        }
+
+        const gemm_out = try Mat.alloc(self.arena.allocator(), &.{ n * out_l, c_out });
+        const w_2d = w.data.reshape(&.{ c_out, col_k });
+        self.dispatchGemm(gemm_out, cols, w_2d.transpose2d(), false);
+
+        const req = x.requires_grad or w.requires_grad or (if (bias_id) |bid| self.nodes.items[bid].requires_grad else false);
+        const id = try self.allocNode(&.{ n, c_out, out_l }, req, .{
+            .conv1d = .{ .x = x_id, .weight = weight_id, .bias = bias_id, .cols = cols, .k = k, .stride = stride, .padding = padding, .dilation = dilation },
+        });
+        const out = self.nodes.items[id].data;
+        const b_data = if (bias_id) |bid| self.nodes.items[bid].data.data else null;
+
+        for (0..n) |ni| for (0..out_l) |ol| {
+            const src = gemm_out.rowSlice(ni * out_l + ol);
+            for (0..c_out) |co| {
+                out.at3(ni, co, ol).* = src[co] + (if (b_data) |bd| bd[co] else 0.0);
+            }
+        };
+        return id;
+    }
 
     pub fn conv2d(self: *Tape, x_id: NodeId, weight_id: NodeId, bias_id: ?NodeId, stride: usize, padding: usize) !NodeId {
         if (self.err) |e| return e;
@@ -959,34 +1177,40 @@ pub const Tape = struct {
         const q = self.nodes.items[q_id];
         const k = self.nodes.items[k_id];
         const v = self.nodes.items[v_id];
-        std.debug.assert((q.data.rank == 3 or q.data.rank == 4) and q.data.sameShape(k.data) and q.data.sameShape(v.data));
-
         const r = q.data.rank;
+        std.debug.assert((r == 3 or r == 4) and k.data.rank == r and v.data.rank == r);
+
         const total_heads: usize = if (r == 3) q.data.shape[0] else q.data.shape[0] * q.data.shape[1];
-        const seq = q.data.shape[r - 2];
+        const seq_q = q.data.shape[r - 2];
+        const seq_kv = k.data.shape[r - 2];
         const dk = q.data.shape[r - 1];
+        const dv = v.data.shape[r - 1];
+        std.debug.assert(k.data.shape[r - 1] == dk and v.data.shape[r - 2] == seq_kv);
+
+        var out_shape = q.data.shape;
+        out_shape[r - 1] = dv;
 
         const a = self.arena.allocator();
-        const probs = try Mat.alloc(a, &.{ total_heads, seq, seq });
+        const probs = try Mat.alloc(a, &.{ total_heads, seq_q, seq_kv });
         const scale_val: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
 
         const req = q.requires_grad or k.requires_grad or v.requires_grad;
-        const id = try self.allocNode(q.data.dims(), req, .{
+        const id = try self.allocNode(out_shape[0..r], req, .{
             .sdpa = .{ .q = q_id, .k = k_id, .v = v_id, .probs = probs, .scale_val = scale_val },
         });
         const out = self.nodes.items[id].data;
 
         for (0..total_heads) |h| {
-            const q_h = Mat.fromSlice(&.{ seq, dk }, q.data.data[h * seq * dk .. (h + 1) * seq * dk]);
-            const k_h = Mat.fromSlice(&.{ seq, dk }, k.data.data[h * seq * dk .. (h + 1) * seq * dk]);
-            const v_h = Mat.fromSlice(&.{ seq, dk }, v.data.data[h * seq * dk .. (h + 1) * seq * dk]);
-            const p_h = Mat.fromSlice(&.{ seq, seq }, probs.data[h * seq * seq .. (h + 1) * seq * seq]);
-            const o_h = Mat.fromSlice(&.{ seq, dk }, out.data[h * seq * dk .. (h + 1) * seq * dk]);
+            const q_h = Mat.fromSlice(&.{ seq_q, dk }, q.data.data[h * seq_q * dk .. (h + 1) * seq_q * dk]);
+            const k_h = Mat.fromSlice(&.{ seq_kv, dk }, k.data.data[h * seq_kv * dk .. (h + 1) * seq_kv * dk]);
+            const v_h = Mat.fromSlice(&.{ seq_kv, dv }, v.data.data[h * seq_kv * dv .. (h + 1) * seq_kv * dv]);
+            const p_h = Mat.fromSlice(&.{ seq_q, seq_kv }, probs.data[h * seq_q * seq_kv .. (h + 1) * seq_q * seq_kv]);
+            const o_h = Mat.fromSlice(&.{ seq_q, dv }, out.data[h * seq_q * dv .. (h + 1) * seq_q * dv]);
 
             self.dispatchGemm(p_h, q_h, k_h.transpose2d(), false);
-            for (0..seq) |i| {
+            for (0..seq_q) |i| {
                 const row = p_h.rowSlice(i);
-                for (0..seq) |j| row[j] = if (causal and j > i) -1e9 else row[j] * scale_val;
+                for (0..seq_kv) |j| row[j] = if (causal and j > i) -1e9 else row[j] * scale_val;
                 ops.softmaxRow(f32, row, row);
             }
             self.dispatchGemm(o_h, p_h, v_h, false);
@@ -1163,6 +1387,29 @@ pub const Tape = struct {
                         }
                     }
                 },
+                .slice_cols => |op| {
+                    const x = nodes[op.x];
+                    if (x.requires_grad) {
+                        for (0..x.data.rows()) |i| {
+                            ops.axpy(f32, 1.0, node.grad.rowSlice(i), x.grad.rowSlice(i)[op.start .. op.start + op.len]);
+                        }
+                    }
+                },
+                .slice_axis0 => |op| {
+                    const x = nodes[op.x];
+                    if (x.requires_grad) {
+                        const stride0 = x.data.strides[0];
+                        ops.axpy(f32, 1.0, node.grad.data, x.grad.data[op.start * stride0 .. (op.start + op.len) * stride0]);
+                    }
+                },
+                .stack_vars => |op| {
+                    const elem_n = node.data.numel() / op.xs.len;
+                    for (op.xs, 0..) |nid, i| {
+                        if (nodes[nid].requires_grad) {
+                            ops.axpy(f32, 1.0, node.grad.data[i * elem_n .. (i + 1) * elem_n], nodes[nid].grad.data[0..elem_n]);
+                        }
+                    }
+                },
                 .relu => |x_id| {
                     const x = nodes[x_id];
                     if (x.requires_grad) {
@@ -1327,6 +1574,73 @@ pub const Tape = struct {
                         for (op.ids, 0..) |tok, i| ops.axpy(f32, 1.0, node.grad.rowSlice(i), table.grad.rowSlice(tok));
                     }
                 },
+                .embedding_bag => |op| {
+                    const table = nodes[op.table];
+                    if (table.requires_grad) {
+                        const d = table.data.cols();
+                        const num_bags = op.offsets.len;
+                        for (0..num_bags) |b| {
+                            const start: usize = op.offsets[b];
+                            const end: usize = if (b + 1 < num_bags) op.offsets[b + 1] else op.ids.len;
+                            if (start >= end) continue;
+                            const g_row = node.grad.rowSlice(b);
+                            switch (op.mode) {
+                                .sum => {
+                                    for (start..end) |pos| ops.axpy(f32, 1.0, g_row, table.grad.rowSlice(op.ids[pos]));
+                                },
+                                .mean => {
+                                    const inv: f32 = 1.0 / @as(f32, @floatFromInt(end - start));
+                                    for (start..end) |pos| ops.axpy(f32, inv, g_row, table.grad.rowSlice(op.ids[pos]));
+                                },
+                                .max => {
+                                    for (0..d) |j| {
+                                        const tok = op.argmax[b * d + j];
+                                        table.grad.rowSlice(tok)[j] += g_row[j];
+                                    }
+                                },
+                            }
+                        }
+                    }
+                },
+                .conv1d => |op| {
+                    const x = nodes[op.x];
+                    const w = nodes[op.weight];
+                    const n = x.data.shape[0];
+                    const c_in = x.data.shape[1];
+                    const len_in = x.data.shape[2];
+                    const c_out = w.data.shape[0];
+                    const out_l = node.data.shape[2];
+                    const col_k = c_in * op.k;
+
+                    const dout_2d = Mat.alloc(self.arena.allocator(), &.{ n * out_l, c_out }) catch unreachable;
+                    for (0..n) |ni| for (0..out_l) |ol| {
+                        const dst = dout_2d.rowSlice(ni * out_l + ol);
+                        for (0..c_out) |co| dst[co] = node.grad.get3(ni, co, ol);
+                    };
+
+                    if (op.bias) |bid| {
+                        const b = nodes[bid];
+                        if (b.requires_grad) for (0..n * out_l) |r| ops.axpy(f32, 1.0, dout_2d.rowSlice(r), b.grad.data);
+                    }
+                    if (w.requires_grad) {
+                        self.dispatchGemm(w.grad.reshape(&.{ c_out, col_k }), dout_2d.transpose2d(), op.cols, true);
+                    }
+                    if (x.requires_grad) {
+                        const dcols = Mat.alloc(self.arena.allocator(), &.{ n * out_l, col_k }) catch unreachable;
+                        self.dispatchGemm(dcols, dout_2d, w.data.reshape(&.{ c_out, col_k }), false);
+                        for (0..n) |ni| for (0..out_l) |ol| {
+                            const row = dcols.rowSlice(ni * out_l + ol);
+                            var col_i: usize = 0;
+                            for (0..c_in) |ci| for (0..op.k) |fk| {
+                                const il_s: isize = @as(isize, @intCast(ol * op.stride + fk * op.dilation)) - @as(isize, @intCast(op.padding));
+                                if (il_s >= 0 and il_s < @as(isize, @intCast(len_in))) {
+                                    x.grad.at3(ni, ci, @intCast(il_s)).* += row[col_i];
+                                }
+                                col_i += 1;
+                            };
+                        };
+                    }
+                },
                 .conv2d => |op| {
                     const x = nodes[op.x];
                     const w = nodes[op.weight];
@@ -1436,38 +1750,40 @@ pub const Tape = struct {
                     const v = nodes[op.v];
                     const r = q.data.rank;
                     const total_heads: usize = if (r == 3) q.data.shape[0] else q.data.shape[0] * q.data.shape[1];
-                    const seq = q.data.shape[r - 2];
+                    const seq_q = q.data.shape[r - 2];
+                    const seq_kv = k.data.shape[r - 2];
                     const dk = q.data.shape[r - 1];
+                    const dv = v.data.shape[r - 1];
 
-                    const dp_buf = Mat.alloc(self.arena.allocator(), &.{ seq, seq }) catch unreachable;
-                    const ds_buf = Mat.alloc(self.arena.allocator(), &.{ seq, seq }) catch unreachable;
+                    const dp_buf = Mat.alloc(self.arena.allocator(), &.{ seq_q, seq_kv }) catch unreachable;
+                    const ds_buf = Mat.alloc(self.arena.allocator(), &.{ seq_q, seq_kv }) catch unreachable;
 
                     for (0..total_heads) |h| {
-                        const q_h = Mat.fromSlice(&.{ seq, dk }, q.data.data[h * seq * dk .. (h + 1) * seq * dk]);
-                        const k_h = Mat.fromSlice(&.{ seq, dk }, k.data.data[h * seq * dk .. (h + 1) * seq * dk]);
-                        const v_h = Mat.fromSlice(&.{ seq, dk }, v.data.data[h * seq * dk .. (h + 1) * seq * dk]);
-                        const p_h = Mat.fromSlice(&.{ seq, seq }, op.probs.data[h * seq * seq .. (h + 1) * seq * seq]);
-                        const do_h = Mat.fromSlice(&.{ seq, dk }, node.grad.data[h * seq * dk .. (h + 1) * seq * dk]);
+                        const q_h = Mat.fromSlice(&.{ seq_q, dk }, q.data.data[h * seq_q * dk .. (h + 1) * seq_q * dk]);
+                        const k_h = Mat.fromSlice(&.{ seq_kv, dk }, k.data.data[h * seq_kv * dk .. (h + 1) * seq_kv * dk]);
+                        const v_h = Mat.fromSlice(&.{ seq_kv, dv }, v.data.data[h * seq_kv * dv .. (h + 1) * seq_kv * dv]);
+                        const p_h = Mat.fromSlice(&.{ seq_q, seq_kv }, op.probs.data[h * seq_q * seq_kv .. (h + 1) * seq_q * seq_kv]);
+                        const do_h = Mat.fromSlice(&.{ seq_q, dv }, node.grad.data[h * seq_q * dv .. (h + 1) * seq_q * dv]);
 
                         if (v.requires_grad) {
-                            const dv_h = Mat.fromSlice(&.{ seq, dk }, v.grad.data[h * seq * dk .. (h + 1) * seq * dk]);
+                            const dv_h = Mat.fromSlice(&.{ seq_kv, dv }, v.grad.data[h * seq_kv * dv .. (h + 1) * seq_kv * dv]);
                             self.dispatchGemm(dv_h, p_h.transpose2d(), do_h, true);
                         }
                         if (q.requires_grad or k.requires_grad) {
                             self.dispatchGemm(dp_buf, do_h, v_h.transpose2d(), false);
-                            for (0..seq) |i| {
+                            for (0..seq_q) |i| {
                                 const pr = p_h.rowSlice(i);
                                 const dpr = dp_buf.rowSlice(i);
                                 const dsr = ds_buf.rowSlice(i);
                                 const d_dot = ops.dot(f32, pr, dpr);
-                                for (0..seq) |j| dsr[j] = op.scale_val * pr[j] * (dpr[j] - d_dot);
+                                for (0..seq_kv) |j| dsr[j] = op.scale_val * pr[j] * (dpr[j] - d_dot);
                             }
                             if (q.requires_grad) {
-                                const dq_h = Mat.fromSlice(&.{ seq, dk }, q.grad.data[h * seq * dk .. (h + 1) * seq * dk]);
+                                const dq_h = Mat.fromSlice(&.{ seq_q, dk }, q.grad.data[h * seq_q * dk .. (h + 1) * seq_q * dk]);
                                 self.dispatchGemm(dq_h, ds_buf, k_h, true);
                             }
                             if (k.requires_grad) {
-                                const dk_h = Mat.fromSlice(&.{ seq, dk }, k.grad.data[h * seq * dk .. (h + 1) * seq * dk]);
+                                const dk_h = Mat.fromSlice(&.{ seq_kv, dk }, k.grad.data[h * seq_kv * dk .. (h + 1) * seq_kv * dk]);
                                 self.dispatchGemm(dk_h, ds_buf.transpose2d(), q_h, true);
                             }
                         }

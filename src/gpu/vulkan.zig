@@ -20,18 +20,22 @@ const gemm_small_spv_raw = @embedFile("gemm_small_spv");
 const elemwise_spv_raw = @embedFile("elemwise_spv");
 const dl_ops_spv_raw = @embedFile("dl_ops_spv");
 const optim_spv_raw = @embedFile("optim_spv");
+const nn_ops_spv_raw = @embedFile("nn_ops_spv");
 
 const gemm_spv_bytes: [gemm_spv_raw.len]u8 align(4) = gemm_spv_raw.*;
 const gemm_small_spv_bytes: [gemm_small_spv_raw.len]u8 align(4) = gemm_small_spv_raw.*;
 const elemwise_spv_bytes: [elemwise_spv_raw.len]u8 align(4) = elemwise_spv_raw.*;
 const dl_ops_spv_bytes: [dl_ops_spv_raw.len]u8 align(4) = dl_ops_spv_raw.*;
 const optim_spv_bytes: [optim_spv_raw.len]u8 align(4) = optim_spv_raw.*;
+const nn_ops_spv_bytes: [nn_ops_spv_raw.len]u8 align(4) = nn_ops_spv_raw.*;
 
 pub const max_batch_dispatches: u32 = 32768;
 
 pub const ElemwiseOp = abi.ElemwiseOp;
 pub const DlOp = abi.DlOp;
 pub const OptimPush = abi.OptimPush;
+pub const NnOp = abi.NnOp;
+pub const NnPush = abi.NnPush;
 const GemmPush = abi.GemmPush;
 const ElemPush = abi.ElemPush;
 const DlPush = abi.DlPush;
@@ -188,6 +192,10 @@ pub const VulkanBackend = struct {
     optim_pipe_layout: vk.PipelineLayout,
     optim_pipeline: vk.Pipeline,
 
+    nn_shader: vk.ShaderModule,
+    nn_pipe_layout: vk.PipelineLayout,
+    nn_pipeline: vk.Pipeline,
+
     cmd_pool: vk.CommandPool,
     cmd_buf: vk.CommandBuffer,
     fence: vk.Fence,
@@ -311,6 +319,7 @@ pub const VulkanBackend = struct {
         const elem_pipe = try createComputePipeline(&dev_f, device, pipeline_cache, desc_layout, &elemwise_spv_bytes, @sizeOf(ElemPush));
         const dl_pipe = try createComputePipeline(&dev_f, device, pipeline_cache, desc_layout, &dl_ops_spv_bytes, @sizeOf(DlPush));
         const optim_pipe = try createComputePipeline(&dev_f, device, pipeline_cache, desc_layout4, &optim_spv_bytes, @sizeOf(OptimPush));
+        const nn_pipe = try createComputePipeline(&dev_f, device, pipeline_cache, desc_layout4, &nn_ops_spv_bytes, @sizeOf(NnPush));
 
         const cp_info = vk.CommandPoolCreateInfo{
             .flags = vk.COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
@@ -364,6 +373,9 @@ pub const VulkanBackend = struct {
             .optim_shader = optim_pipe.shader,
             .optim_pipe_layout = optim_pipe.layout,
             .optim_pipeline = optim_pipe.pipeline,
+            .nn_shader = nn_pipe.shader,
+            .nn_pipe_layout = nn_pipe.layout,
+            .nn_pipeline = nn_pipe.pipeline,
             .cmd_pool = cmd_pool,
             .cmd_buf = cmd_buf,
             .fence = fence,
@@ -392,6 +404,9 @@ pub const VulkanBackend = struct {
         self.dev_fns.destroyPipeline(self.device, self.optim_pipeline, null);
         self.dev_fns.destroyPipelineLayout(self.device, self.optim_pipe_layout, null);
         self.dev_fns.destroyShaderModule(self.device, self.optim_shader, null);
+        self.dev_fns.destroyPipeline(self.device, self.nn_pipeline, null);
+        self.dev_fns.destroyPipelineLayout(self.device, self.nn_pipe_layout, null);
+        self.dev_fns.destroyShaderModule(self.device, self.nn_shader, null);
         self.dev_fns.destroyDescriptorPool(self.device, self.desc_pool, null);
         self.dev_fns.destroyDescriptorSetLayout(self.device, self.desc_layout, null);
         self.dev_fns.destroyDescriptorSetLayout(self.device, self.desc_layout4, null);
@@ -713,6 +728,51 @@ pub const VulkanBackend = struct {
         self.dev_fns.cmdBindPipeline(self.cmd_buf, vk.PIPELINE_BIND_POINT_COMPUTE, self.optim_pipeline);
         self.dev_fns.cmdBindDescriptorSets(self.cmd_buf, vk.PIPELINE_BIND_POINT_COMPUTE, self.optim_pipe_layout, 0, 1, @ptrCast(&ds), 0, null);
         self.dev_fns.cmdPushConstants(self.cmd_buf, self.optim_pipe_layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, @sizeOf(OptimPush), &push);
+        self.dev_fns.cmdDispatch(self.cmd_buf, gx, 1, 1);
+    }
+
+    /// Records a 4-buffer NN compute kernel (`LayerNorm`, `RMSNorm`, `Embedding`, `Conv2d` im2col/col2im, `MaxPool2d`).
+    pub fn cmdNnOp(
+        self: *VulkanBackend,
+        s0: GpuSlice,
+        s1: GpuSlice,
+        s2: GpuSlice,
+        s3: GpuSlice,
+        push: NnPush,
+        threads: usize,
+    ) !void {
+        if (threads == 0) return;
+        if (self.desc_sets_used >= max_batch_dispatches) {
+            try self.flush();
+            try self.beginBatch();
+        }
+        const alloc_info = vk.DescriptorSetAllocateInfo{
+            .descriptorPool = self.desc_pool,
+            .descriptorSetCount = 1,
+            .pSetLayouts = @ptrCast(&self.desc_layout4),
+        };
+        var ds: vk.DescriptorSet = vk.NULL_HANDLE;
+        if (self.dev_fns.allocateDescriptorSets(self.device, &alloc_info, @ptrCast(&ds)) != vk.SUCCESS) {
+            return error.VulkanDescriptorPoolExhausted;
+        }
+        self.desc_sets_used += 1;
+
+        const b0 = sliceInfo(s0);
+        const b1 = sliceInfo(s1);
+        const b2 = sliceInfo(s2);
+        const b3 = sliceInfo(s3);
+        const writes = [4]vk.WriteDescriptorSet{
+            .{ .dstSet = ds, .dstBinding = 0, .descriptorCount = 1, .descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = @ptrCast(&b0) },
+            .{ .dstSet = ds, .dstBinding = 1, .descriptorCount = 1, .descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = @ptrCast(&b1) },
+            .{ .dstSet = ds, .dstBinding = 2, .descriptorCount = 1, .descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = @ptrCast(&b2) },
+            .{ .dstSet = ds, .dstBinding = 3, .descriptorCount = 1, .descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = @ptrCast(&b3) },
+        };
+        self.dev_fns.updateDescriptorSets(self.device, 4, &writes, 0, null);
+
+        const gx: u32 = @intCast((threads + 255) / 256);
+        self.dev_fns.cmdBindPipeline(self.cmd_buf, vk.PIPELINE_BIND_POINT_COMPUTE, self.nn_pipeline);
+        self.dev_fns.cmdBindDescriptorSets(self.cmd_buf, vk.PIPELINE_BIND_POINT_COMPUTE, self.nn_pipe_layout, 0, 1, @ptrCast(&ds), 0, null);
+        self.dev_fns.cmdPushConstants(self.cmd_buf, self.nn_pipe_layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, @sizeOf(NnPush), &push);
         self.dev_fns.cmdDispatch(self.cmd_buf, gx, 1, 1);
     }
 

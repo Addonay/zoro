@@ -20,6 +20,12 @@ pub fn Tensor(comptime T: type) type {
 
         const Self = @This();
         pub const Scalar = T;
+        pub const empty: Self = .{
+            .rank = 0,
+            .shape = .{ 0, 0, 0, 0, 0, 0 },
+            .strides = .{ 0, 0, 0, 0, 0, 0 },
+            .data = &.{},
+        };
 
         pub fn fromSlice(shape_in: []const usize, data: []T) Self {
             std.debug.assert(shape_in.len >= 1 and shape_in.len <= max_rank);
@@ -260,6 +266,138 @@ pub fn Tensor(comptime T: type) type {
             return .{ .rank = out_rank, .shape = out_shape };
         }
 
+        /// Zero-copy range view along `axis` covering `[start, start + length)`.
+        /// Works for any rank (1..6) and preserves all strides, so chained `narrow` calls never allocate.
+        pub fn narrow(self: Self, axis: usize, start: usize, length: usize) Self {
+            std.debug.assert(axis < self.rank);
+            std.debug.assert(start + length <= self.shape[axis]);
+            var out = self;
+            out.shape[axis] = length;
+            out.data = self.data[start * self.strides[axis] ..];
+            return out;
+        }
+
+        /// Index-select along `axis`: replaces dimension `axis` with `indices.len` slices
+        /// selected from `self` at `indices[k]`. Works for any rank (1..6) and strided views.
+        pub fn gather(self: Self, allocator: std.mem.Allocator, indices: []const usize, axis: usize) !Self {
+            if (axis >= self.rank) return error.InvalidAxis;
+            if (indices.len == 0) return error.EmptyIndices;
+            for (indices) |idx| {
+                if (idx >= self.shape[axis]) return error.IndexOutOfBounds;
+            }
+
+            var out_shape: [max_rank]usize = self.shape;
+            out_shape[axis] = indices.len;
+            const out = try alloc(allocator, out_shape[0..self.rank]);
+
+            // Fast contiguous row-gather path for axis == 0
+            if (axis == 0 and self.isContiguous()) {
+                const row_elems = if (self.rank == 1) 1 else self.strides[0];
+                for (indices, 0..) |src_idx, dst_idx| {
+                    const src_off = src_idx * row_elems;
+                    const dst_off = dst_idx * row_elems;
+                    @memcpy(out.data[dst_off .. dst_off + row_elems], self.data[src_off .. src_off + row_elems]);
+                }
+                return out;
+            }
+
+            var coords: [max_rank]usize = .{ 0, 0, 0, 0, 0, 0 };
+            var src_coords: [max_rank]usize = .{ 0, 0, 0, 0, 0, 0 };
+            const total = out.numel();
+            for (0..total) |_| {
+                const c = coords[0..self.rank];
+                @memcpy(src_coords[0..self.rank], c);
+                src_coords[axis] = indices[c[axis]];
+                out.data[out.offsetOf(c)] = self.data[self.offsetOf(src_coords[0..self.rank])];
+                advanceCoords(out.dims(), c);
+            }
+            return out;
+        }
+
+        /// Constant-pads each axis `d` with `pads[d][0]` leading and `pads[d][1]` trailing elements of `pad_val`.
+        pub fn pad(self: Self, allocator: std.mem.Allocator, pads: []const [2]usize, pad_val: T) !Self {
+            if (pads.len != self.rank) return error.InvalidPadding;
+            var out_shape: [max_rank]usize = .{ 1, 1, 1, 1, 1, 1 };
+            for (0..self.rank) |d| {
+                out_shape[d] = self.shape[d] + pads[d][0] + pads[d][1];
+            }
+            const out = try full(allocator, out_shape[0..self.rank], pad_val);
+
+            var coords: [max_rank]usize = .{ 0, 0, 0, 0, 0, 0 };
+            var dst_coords: [max_rank]usize = .{ 0, 0, 0, 0, 0, 0 };
+            const total = self.numel();
+            for (0..total) |_| {
+                const c = coords[0..self.rank];
+                for (0..self.rank) |d| dst_coords[d] = c[d] + pads[d][0];
+                out.data[out.offsetOf(dst_coords[0..self.rank])] = self.data[self.offsetOf(c)];
+                advanceCoords(self.dims(), c);
+            }
+            return out;
+        }
+
+        /// Concatenates `tensors` along `axis`. All inputs must share the same rank and non-concat dimensions.
+        pub fn concat(allocator: std.mem.Allocator, tensors: []const Self, axis: usize) !Self {
+            if (tensors.len == 0) return error.EmptyTensorList;
+            const rank = tensors[0].rank;
+            if (axis >= rank) return error.InvalidAxis;
+
+            var out_shape: [max_rank]usize = tensors[0].shape;
+            out_shape[axis] = 0;
+            for (tensors) |t| {
+                if (t.rank != rank) return error.ShapeMismatch;
+                for (0..rank) |d| {
+                    if (d != axis and t.shape[d] != out_shape[d]) return error.ShapeMismatch;
+                }
+                out_shape[axis] += t.shape[axis];
+            }
+
+            const out = try alloc(allocator, out_shape[0..rank]);
+            var axis_off: usize = 0;
+            for (tensors) |t| {
+                if (axis == 0 and t.isContiguous()) {
+                    const elem_off = axis_off * out.strides[0];
+                    const n = t.numel();
+                    @memcpy(out.data[elem_off .. elem_off + n], t.data[0..n]);
+                } else {
+                    const dst_view = out.narrow(axis, axis_off, t.shape[axis]);
+                    dst_view.copyFrom(t);
+                }
+                axis_off += t.shape[axis];
+            }
+            return out;
+        }
+
+        /// Stacks equal-shape `tensors` along a new dimension inserted at `axis` (`0..rank`).
+        pub fn stack(allocator: std.mem.Allocator, tensors: []const Self, axis: usize) !Self {
+            if (tensors.len == 0) return error.EmptyTensorList;
+            const src_rank = tensors[0].rank;
+            if (src_rank >= max_rank or axis > src_rank) return error.InvalidAxis;
+            for (tensors[1..]) |t| {
+                if (!t.sameShape(tensors[0])) return error.ShapeMismatch;
+            }
+
+            var out_shape: [max_rank]usize = .{ 1, 1, 1, 1, 1, 1 };
+            for (0..axis) |d| out_shape[d] = tensors[0].shape[d];
+            out_shape[axis] = tensors.len;
+            for (axis..src_rank) |d| out_shape[d + 1] = tensors[0].shape[d];
+
+            const out = try alloc(allocator, out_shape[0 .. src_rank + 1]);
+            for (tensors, 0..) |t, ti| {
+                var dst_coords: [max_rank]usize = .{ 0, 0, 0, 0, 0, 0 };
+                var src_coords: [max_rank]usize = .{ 0, 0, 0, 0, 0, 0 };
+                dst_coords[axis] = ti;
+                const total = t.numel();
+                for (0..total) |_| {
+                    const sc = src_coords[0..src_rank];
+                    for (0..axis) |d| dst_coords[d] = sc[d];
+                    for (axis..src_rank) |d| dst_coords[d + 1] = sc[d];
+                    out.data[out.offsetOf(dst_coords[0 .. src_rank + 1])] = t.data[t.offsetOf(sc)];
+                    advanceCoords(t.dims(), sc);
+                }
+            }
+            return out;
+        }
+
         /// Zero-copy contiguous row slice `[start, end)` for a 2D tensor.
         pub fn sliceRows(self: Self, start: usize, end: usize) Self {
             std.debug.assert(self.rank == 2 and self.isContiguous());
@@ -348,6 +486,16 @@ pub fn Tensor(comptime T: type) type {
             try writer.print("Tensor(shape={any}, numel={d})\n", .{ self.dims(), self.numel() });
         }
     };
+}
+
+/// Top-level helper for concatenating tensors along `axis`.
+pub fn concat(comptime T: type, allocator: std.mem.Allocator, tensors: []const Tensor(T), axis: usize) !Tensor(T) {
+    return Tensor(T).concat(allocator, tensors, axis);
+}
+
+/// Top-level helper for stacking equal-shape tensors along a new `axis`.
+pub fn stack(comptime T: type, allocator: std.mem.Allocator, tensors: []const Tensor(T), axis: usize) !Tensor(T) {
+    return Tensor(T).stack(allocator, tensors, axis);
 }
 
 test "Tensor N-D permute, contiguous, and broadcasting" {
@@ -544,4 +692,65 @@ test "rank-1 tensor broadcasts up to rank 6 with zero strides" {
     const bc6 = try v.broadcastTo(&.{ 2, 1, 3, 1, 2, 3 });
     try std.testing.expectEqual(@as(usize, 6), bc6.rank);
     try std.testing.expectError(error.IncompatibleBroadcastShape, v.broadcastTo(&.{ 2, 1, 3, 1, 2, 4 }));
+}
+
+test "Tensor narrow, concat, stack, gather, and pad" {
+    const allocator = std.testing.allocator;
+    const T = Tensor(f32);
+
+    // narrow (chained zero-copy views)
+    const x = try T.alloc(allocator, &.{ 6, 4 });
+    defer x.deinit(allocator);
+    for (x.data, 0..) |*v, i| v.* = @floatFromInt(i);
+    const sub = x.narrow(0, 2, 3).narrow(1, 1, 2);
+    try std.testing.expectEqualSlices(usize, &.{ 3, 2 }, sub.dims());
+    try std.testing.expectEqual(@as(f32, 9), sub.get2(0, 0));
+    try std.testing.expectEqual(@as(f32, 18), sub.get2(2, 1));
+
+    // concat along axis 0 and axis 1
+    const a = try T.full(allocator, &.{ 2, 3 }, 1.0);
+    defer a.deinit(allocator);
+    const b = try T.full(allocator, &.{ 2, 3 }, 2.0);
+    defer b.deinit(allocator);
+    const c0 = try concat(f32, allocator, &.{ a, b }, 0);
+    defer c0.deinit(allocator);
+    try std.testing.expectEqualSlices(usize, &.{ 4, 3 }, c0.dims());
+    try std.testing.expectEqual(@as(f32, 1.0), c0.get2(1, 2));
+    try std.testing.expectEqual(@as(f32, 2.0), c0.get2(2, 0));
+
+    const c1 = try concat(f32, allocator, &.{ a, b }, 1);
+    defer c1.deinit(allocator);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 6 }, c1.dims());
+    try std.testing.expectEqual(@as(f32, 1.0), c1.get2(0, 2));
+    try std.testing.expectEqual(@as(f32, 2.0), c1.get2(0, 3));
+
+    // stack along new axis
+    const st = try stack(f32, allocator, &.{ a, b }, 1);
+    defer st.deinit(allocator);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 2, 3 }, st.dims());
+    try std.testing.expectEqual(@as(f32, 1.0), st.get3(0, 0, 0));
+    try std.testing.expectEqual(@as(f32, 2.0), st.get3(0, 1, 0));
+
+    // gather along axis 0 and axis 1
+    const g0 = try x.gather(allocator, &.{ 5, 0, 2 }, 0);
+    defer g0.deinit(allocator);
+    try std.testing.expectEqualSlices(usize, &.{ 3, 4 }, g0.dims());
+    try std.testing.expectEqual(@as(f32, 20), g0.get2(0, 0));
+    try std.testing.expectEqual(@as(f32, 0), g0.get2(1, 0));
+    try std.testing.expectEqual(@as(f32, 8), g0.get2(2, 0));
+
+    const g1 = try x.gather(allocator, &.{ 3, 1 }, 1);
+    defer g1.deinit(allocator);
+    try std.testing.expectEqualSlices(usize, &.{ 6, 2 }, g1.dims());
+    try std.testing.expectEqual(@as(f32, 3), g1.get2(0, 0));
+    try std.testing.expectEqual(@as(f32, 5), g1.get2(1, 1));
+
+    // pad
+    const p = try a.pad(allocator, &.{ .{ 1, 1 }, .{ 2, 1 } }, -1.0);
+    defer p.deinit(allocator);
+    try std.testing.expectEqualSlices(usize, &.{ 4, 6 }, p.dims());
+    try std.testing.expectEqual(@as(f32, -1.0), p.get2(0, 0));
+    try std.testing.expectEqual(@as(f32, 1.0), p.get2(1, 2));
+    try std.testing.expectEqual(@as(f32, 1.0), p.get2(2, 4));
+    try std.testing.expectEqual(@as(f32, -1.0), p.get2(2, 5));
 }

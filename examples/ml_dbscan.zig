@@ -1,6 +1,4 @@
-//! GAP DETECTOR: `zoro.ml.DBSCAN` does not exist yet (only KMeans clustering ships).
-//! `zig build missing` asserts this file still fails to compile.
-
+//! Density-based clustering (`zoro.ml.DBSCAN`) with automatic noise detection (`-1`).
 const std = @import("std");
 const zoro = @import("zoro");
 
@@ -20,13 +18,12 @@ pub fn main(init: std.process.Init) !void {
     };
     const x = ctx.tensor(&.{ 9, 2 }, &x_data);
 
-    var db = try zoro.ml.DBSCAN.init(ctx, .{ .eps = 0.5, .min_samples = 3 });
+    var db = zoro.ml.DBSCAN.init(ctx, .{ .eps = 0.5, .min_samples = 3 });
     defer db.deinit();
 
     const labels = try db.fitPredict(x);
     defer ctx.free(labels);
 
-    // -1 marks noise points.
     try out.print("DBSCAN labels={any} clusters={d}\n", .{ labels, db.numClusters() });
     try out.flush();
 }

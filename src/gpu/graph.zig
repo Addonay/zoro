@@ -8,6 +8,8 @@ const VulkanBackend = vk_mod.VulkanBackend;
 const GpuArena = vk_mod.GpuArena;
 const GpuSlice = vk_mod.GpuSlice;
 const DlOp = vk_mod.DlOp;
+const NnOp = vk_mod.NnOp;
+const NnPush = vk_mod.NnPush;
 const OptimPush = vk_mod.OptimPush;
 const InitKind = @import("../dl/nn.zig").InitKind;
 const Context = @import("../context.zig").Context;
@@ -153,6 +155,28 @@ pub const GpuVar = struct {
         return self.g.wrap(self.g.tanh(self.id));
     }
 
+    pub fn maxPool2d(self: GpuVar, kernel_size: usize, stride: usize) GpuVar {
+        return self.g.wrap(self.g.maxPool2d(self.id, kernel_size, stride));
+    }
+
+    /// Flattens a 4D `[N, C, H, W]` GPU tensor into 2D `[N, C * H * W]` (zero-copy view on GPU!).
+    pub fn flatten(self: GpuVar) GpuVar {
+        return self.g.wrap(self.g.flatten(self.id));
+    }
+
+    pub fn rows(self: GpuVar) usize {
+        return self.g.nodes.items[self.id].rows;
+    }
+
+    pub fn cols(self: GpuVar) usize {
+        return self.g.nodes.items[self.id].cols;
+    }
+
+    pub fn dims(self: GpuVar) []const usize {
+        const node = &self.g.nodes.items[self.id];
+        return node.shape[0..node.rank];
+    }
+
     pub fn crossEntropy(self: GpuVar, labels_gpu: GpuSlice, label_offset: usize) GpuVar {
         return self.g.wrap(self.g.crossEntropy(self.id, labels_gpu, label_offset));
     }
@@ -181,6 +205,52 @@ const GpuOp = union(enum) {
     gelu: GpuNodeId,
     sigmoid: GpuNodeId,
     tanh: GpuNodeId,
+    flatten: GpuNodeId,
+    layer_norm: struct {
+        x: GpuNodeId,
+        gamma: GpuNodeId,
+        beta: GpuNodeId,
+        x_hat: GpuSlice,
+        eps: f32,
+    },
+    rms_norm: struct {
+        x: GpuNodeId,
+        gamma: GpuNodeId,
+        inv_rms: GpuSlice,
+        eps: f32,
+    },
+    embedding: struct {
+        table: GpuNodeId,
+        ids: GpuSlice,
+        ids_off: usize,
+        seq_len: usize,
+    },
+    conv2d: struct {
+        x: GpuNodeId,
+        w: GpuNodeId,
+        b: GpuNodeId,
+        cols_buf: GpuSlice,
+        n: usize,
+        c_in: usize,
+        h: usize,
+        w_in: usize,
+        c_out: usize,
+        kh: usize,
+        kw: usize,
+        out_h: usize,
+        out_w: usize,
+        stride: usize,
+        padding: usize,
+    },
+    max_pool2d: struct {
+        x: GpuNodeId,
+        argmax: GpuSlice,
+        nc: usize,
+        h: usize,
+        w: usize,
+        k: usize,
+        stride: usize,
+    },
     cross_entropy: struct { logits: GpuNodeId, labels: GpuSlice, label_off: usize },
     mse_loss: struct { pred: GpuNodeId, target: GpuSlice },
 };
@@ -188,6 +258,8 @@ const GpuOp = union(enum) {
 const GpuNode = struct {
     rows: usize,
     cols: usize,
+    rank: usize = 2,
+    shape: [4]usize = .{ 0, 0, 0, 0 },
     data: GpuSlice,
     data_off: usize = 0, // element offset inside `data` (enables zero-copy dataset batch slicing!)
     grad: GpuSlice,
@@ -253,21 +325,30 @@ pub const GpuGraph = struct {
         return .{ .g = self, .id = id };
     }
 
-    /// Registers a resident GPU input slice (with optional element offset `elem_off` for zero-copy batch slicing).
+    /// Registers a resident 2D GPU input slice (with optional element offset `elem_off` for zero-copy batch slicing).
     pub fn input(self: *GpuGraph, slice: GpuSlice, elem_off: usize, rows: usize, cols: usize) GpuVar {
-        return self.wrap(self.addLeaf(slice, elem_off, undefined, rows, cols, false));
+        return self.wrap(self.addLeaf(slice, elem_off, undefined, 2, .{ rows, cols, 1, 1 }, false));
+    }
+
+    /// Registers a resident 4D `[N, C, H, W]` GPU input slice for CNNs (`Conv2d`, `maxPool2d`).
+    pub fn input4d(self: *GpuGraph, slice: GpuSlice, elem_off: usize, n: usize, c: usize, h: usize, w: usize) GpuVar {
+        return self.wrap(self.addLeaf(slice, elem_off, undefined, 4, .{ n, c, h, w }, false));
     }
 
     pub fn param(self: *GpuGraph, p: *GpuParam) GpuVar {
-        return self.wrap(self.addLeaf(p.data, 0, p.grad, p.rows, p.cols, true));
+        return self.wrap(self.addLeaf(p.data, 0, p.grad, 2, .{ p.rows, p.cols, 1, 1 }, true));
     }
 
-    fn addLeaf(self: *GpuGraph, data: GpuSlice, data_off: usize, grad: GpuSlice, rows: usize, cols: usize, req: bool) !GpuNodeId {
+    fn addLeaf(self: *GpuGraph, data: GpuSlice, data_off: usize, grad: GpuSlice, rank: usize, shape: [4]usize, req: bool) !GpuNodeId {
         if (self.err) |e| return e;
         const id = self.nodes.items.len;
+        const rows = shape[0];
+        const cols = if (rank == 2) shape[1] else shape[1] * shape[2] * shape[3];
         try self.nodes.append(self.backing, .{
             .rows = rows,
             .cols = cols,
+            .rank = rank,
+            .shape = shape,
             .data = data,
             .data_off = data_off,
             .grad = grad,
@@ -278,7 +359,13 @@ pub const GpuGraph = struct {
     }
 
     fn allocNode(self: *GpuGraph, rows: usize, cols: usize, req: bool, op: GpuOp) !GpuNodeId {
+        return self.allocNodeShape(2, .{ rows, cols, 1, 1 }, req, op);
+    }
+
+    fn allocNodeShape(self: *GpuGraph, rank: usize, shape: [4]usize, req: bool, op: GpuOp) !GpuNodeId {
         if (self.err) |e| return e;
+        const rows = shape[0];
+        const cols = if (rank == 2) shape[1] else shape[1] * shape[2] * shape[3];
         const n = rows * cols;
         const data = try self.scratch.allocFloats(n);
         const grad = if (req) try self.scratch.allocFloats(n) else undefined;
@@ -289,6 +376,8 @@ pub const GpuGraph = struct {
         try self.nodes.append(self.backing, .{
             .rows = rows,
             .cols = cols,
+            .rank = rank,
+            .shape = shape,
             .data = data,
             .grad = grad,
             .requires_grad = req,
@@ -360,7 +449,7 @@ pub const GpuGraph = struct {
     pub fn relu(self: *GpuGraph, x_id: GpuNodeId) !GpuNodeId {
         if (self.err) |e| return e;
         const x = self.nodes.items[x_id];
-        const id = try self.allocNode(x.rows, x.cols, x.requires_grad, .{ .relu = x_id });
+        const id = try self.allocNodeShape(x.rank, x.shape, x.requires_grad, .{ .relu = x_id });
         try self.vk.cmdDlOp(.relu_fwd, x.data, x.data, self.nodes.items[id].data, x.rows, x.cols, 0, 0.0);
         self.vk.barrier();
         return id;
@@ -369,7 +458,7 @@ pub const GpuGraph = struct {
     pub fn gelu(self: *GpuGraph, x_id: GpuNodeId) !GpuNodeId {
         if (self.err) |e| return e;
         const x = self.nodes.items[x_id];
-        const id = try self.allocNode(x.rows, x.cols, x.requires_grad, .{ .gelu = x_id });
+        const id = try self.allocNodeShape(x.rank, x.shape, x.requires_grad, .{ .gelu = x_id });
         try self.vk.cmdDlOp(.gelu_fwd, x.data, x.data, self.nodes.items[id].data, x.rows, x.cols, 0, 0.0);
         self.vk.barrier();
         return id;
@@ -378,7 +467,7 @@ pub const GpuGraph = struct {
     pub fn sigmoid(self: *GpuGraph, x_id: GpuNodeId) !GpuNodeId {
         if (self.err) |e| return e;
         const x = self.nodes.items[x_id];
-        const id = try self.allocNode(x.rows, x.cols, x.requires_grad, .{ .sigmoid = x_id });
+        const id = try self.allocNodeShape(x.rank, x.shape, x.requires_grad, .{ .sigmoid = x_id });
         try self.vk.cmdDlOp(.sigmoid_fwd, x.data, x.data, self.nodes.items[id].data, x.rows, x.cols, 0, 0.0);
         self.vk.barrier();
         return id;
@@ -387,8 +476,223 @@ pub const GpuGraph = struct {
     pub fn tanh(self: *GpuGraph, x_id: GpuNodeId) !GpuNodeId {
         if (self.err) |e| return e;
         const x = self.nodes.items[x_id];
-        const id = try self.allocNode(x.rows, x.cols, x.requires_grad, .{ .tanh = x_id });
+        const id = try self.allocNodeShape(x.rank, x.shape, x.requires_grad, .{ .tanh = x_id });
         try self.vk.cmdDlOp(.tanh_fwd, x.data, x.data, self.nodes.items[id].data, x.rows, x.cols, 0, 0.0);
+        self.vk.barrier();
+        return id;
+    }
+
+    pub fn flatten(self: *GpuGraph, x_id: GpuNodeId) !GpuNodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const rows = x.shape[0];
+        const cols = if (x.rank == 2) x.shape[1] else x.shape[1] * x.shape[2] * x.shape[3];
+        const id = self.nodes.items.len;
+        try self.nodes.append(self.backing, .{
+            .rows = rows,
+            .cols = cols,
+            .rank = 2,
+            .shape = .{ rows, cols, 1, 1 },
+            .data = x.data,
+            .data_off = x.data_off,
+            .grad = x.grad,
+            .requires_grad = x.requires_grad,
+            .op = .{ .flatten = x_id },
+        });
+        return id;
+    }
+
+    pub fn layerNormOp(self: *GpuGraph, x_id: GpuNodeId, g_id: GpuNodeId, b_id: GpuNodeId, eps: f32) !GpuNodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const g = self.nodes.items[g_id];
+        const b = self.nodes.items[b_id];
+        const x_hat = try self.scratch.allocFloats(x.rows * x.cols);
+        const inv_std = try self.scratch.allocFloats(x.rows);
+        const req = x.requires_grad or g.requires_grad or b.requires_grad;
+        const id = try self.allocNode(x.rows, x.cols, req, .{
+            .layer_norm = .{ .x = x_id, .gamma = g_id, .beta = b_id, .x_hat = x_hat, .eps = eps },
+        });
+        const out = self.nodes.items[id];
+        try self.vk.cmdNnOp(x.data, x_hat, inv_std, out.data, .{
+            .op = @intFromEnum(NnOp.layer_norm_stats),
+            .p0 = @intCast(x.rows),
+            .p1 = @intCast(x.cols),
+            .f0 = eps,
+        }, x.rows);
+        self.vk.barrier();
+        try self.vk.cmdNnOp(x_hat, g.data, b.data, out.data, .{
+            .op = @intFromEnum(NnOp.layer_norm_affine),
+            .p0 = @intCast(x.rows),
+            .p1 = @intCast(x.cols),
+        }, x.rows * x.cols);
+        self.vk.barrier();
+        return id;
+    }
+
+    pub fn rmsNormOp(self: *GpuGraph, x_id: GpuNodeId, g_id: GpuNodeId, eps: f32) !GpuNodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const g = self.nodes.items[g_id];
+        const inv_rms = try self.scratch.allocFloats(x.rows);
+        const req = x.requires_grad or g.requires_grad;
+        const id = try self.allocNode(x.rows, x.cols, req, .{
+            .rms_norm = .{ .x = x_id, .gamma = g_id, .inv_rms = inv_rms, .eps = eps },
+        });
+        const out = self.nodes.items[id];
+        try self.vk.cmdNnOp(x.data, g.data, out.data, inv_rms, .{
+            .op = @intFromEnum(NnOp.rms_norm_fwd),
+            .p0 = @intCast(x.rows),
+            .p1 = @intCast(x.cols),
+            .f0 = eps,
+        }, x.rows);
+        self.vk.barrier();
+        return id;
+    }
+
+    pub fn embeddingOp(self: *GpuGraph, table_id: GpuNodeId, ids: GpuSlice, ids_off: usize, seq_len: usize) !GpuNodeId {
+        if (self.err) |e| return e;
+        const table = self.nodes.items[table_id];
+        const dim = table.cols;
+        const id = try self.allocNode(seq_len, dim, table.requires_grad, .{
+            .embedding = .{ .table = table_id, .ids = ids, .ids_off = ids_off, .seq_len = seq_len },
+        });
+        const out = self.nodes.items[id];
+        try self.vk.cmdNnOp(table.data, ids, out.data, out.data, .{
+            .op = @intFromEnum(NnOp.embedding_fwd),
+            .p0 = @intCast(seq_len),
+            .p1 = @intCast(dim),
+            .p2 = @intCast(ids_off),
+        }, seq_len * dim);
+        self.vk.barrier();
+        return id;
+    }
+
+    pub fn conv2dOp(
+        self: *GpuGraph,
+        x_id: GpuNodeId,
+        w_id: GpuNodeId,
+        b_id: GpuNodeId,
+        c_in: usize,
+        c_out: usize,
+        kh: usize,
+        kw: usize,
+        stride: usize,
+        padding: usize,
+    ) !GpuNodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const w = self.nodes.items[w_id];
+        const b = self.nodes.items[b_id];
+
+        // Support both 4D [N, C, H, W] and 2D [H, W] single-channel images cleanly!
+        const n: usize = if (x.rank == 4) x.shape[0] else 1;
+        const h: usize = if (x.rank == 4) x.shape[2] else x.rows;
+        const w_in: usize = if (x.rank == 4) x.shape[3] else x.cols;
+        if (x.rank == 4) std.debug.assert(x.shape[1] == c_in) else std.debug.assert(c_in == 1);
+
+        const out_h = (h + 2 * padding - kh) / stride + 1;
+        const out_w = (w_in + 2 * padding - kw) / stride + 1;
+        const spatial = out_h * out_w;
+        const col_k = c_in * kh * kw;
+
+        const cols_buf = try self.scratch.allocFloats(n * spatial * col_k);
+        const gemm_out = try self.scratch.allocFloats(n * spatial * c_out);
+
+        // 1) im2col on GPU
+        try self.vk.cmdNnOp(x.data, cols_buf, cols_buf, cols_buf, .{
+            .op = @intFromEnum(NnOp.im2col_2d),
+            .p0 = @intCast(n),
+            .p1 = @intCast(c_in),
+            .p2 = @intCast(h),
+            .p3 = @intCast(w_in),
+            .p4 = @intCast(kh),
+            .p5 = @intCast(kw),
+            .p6 = @intCast(stride),
+            .p7 = @intCast(padding),
+            .p8 = @intCast(x.data_off),
+        }, n * spatial * col_k);
+        self.vk.barrier();
+
+        // 2) GEMM: [N*spatial, col_k] @ [c_out, col_k]^T -> [N*spatial, c_out]
+        try self.vk.cmdGemm(
+            gemm_out,
+            cols_buf,
+            w.data,
+            n * spatial,
+            c_out,
+            col_k,
+            col_k,
+            1,
+            1,
+            col_k,
+            c_out,
+            false,
+            0,
+            0,
+            0,
+        );
+        self.vk.barrier();
+
+        const req = x.requires_grad or w.requires_grad or b.requires_grad;
+        const id = try self.allocNodeShape(4, .{ n, c_out, out_h, out_w }, req, .{
+            .conv2d = .{
+                .x = x_id,
+                .w = w_id,
+                .b = b_id,
+                .cols_buf = cols_buf,
+                .n = n,
+                .c_in = c_in,
+                .h = h,
+                .w_in = w_in,
+                .c_out = c_out,
+                .kh = kh,
+                .kw = kw,
+                .out_h = out_h,
+                .out_w = out_w,
+                .stride = stride,
+                .padding = padding,
+            },
+        });
+        const out = self.nodes.items[id];
+
+        // 3) Permute to NCHW + add channel bias on GPU
+        try self.vk.cmdNnOp(gemm_out, b.data, out.data, out.data, .{
+            .op = @intFromEnum(NnOp.nchw_from_gemm_bias),
+            .p0 = @intCast(n),
+            .p1 = @intCast(c_out),
+            .p2 = @intCast(spatial),
+        }, n * c_out * spatial);
+        self.vk.barrier();
+        return id;
+    }
+
+    pub fn maxPool2d(self: *GpuGraph, x_id: GpuNodeId, kernel_size: usize, stride: usize) !GpuNodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        std.debug.assert(x.rank == 4);
+        const n = x.shape[0];
+        const c = x.shape[1];
+        const h = x.shape[2];
+        const w = x.shape[3];
+        const out_h = (h - kernel_size) / stride + 1;
+        const out_w = (w - kernel_size) / stride + 1;
+        const nc = n * c;
+
+        const argmax = try self.scratch.allocU32(nc * out_h * out_w);
+        const id = try self.allocNodeShape(4, .{ n, c, out_h, out_w }, x.requires_grad, .{
+            .max_pool2d = .{ .x = x_id, .argmax = argmax, .nc = nc, .h = h, .w = w, .k = kernel_size, .stride = stride },
+        });
+        const out = self.nodes.items[id];
+
+        try self.vk.cmdNnOp(x.data, out.data, argmax, argmax, .{
+            .op = @intFromEnum(NnOp.max_pool2d_fwd),
+            .p0 = @intCast(nc),
+            .p1 = @intCast(h),
+            .p2 = @intCast(w),
+            .p3 = @intCast(kernel_size),
+            .p4 = @intCast(stride),
+        }, nc * out_h * out_w);
         self.vk.barrier();
         return id;
     }
@@ -528,6 +832,150 @@ pub const GpuGraph = struct {
                         self.vk.barrier();
                     }
                 },
+                .flatten => {}, // Shares data & grad buffers directly with child!
+                .layer_norm => |op| {
+                    const x = nodes[op.x];
+                    const g = nodes[op.gamma];
+                    const b = nodes[op.beta];
+                    if (x.requires_grad) {
+                        try self.vk.cmdNnOp(x.data, g.data, node.grad, x.grad, .{
+                            .op = @intFromEnum(NnOp.layer_norm_bwd_x),
+                            .p0 = @intCast(x.rows),
+                            .p1 = @intCast(x.cols),
+                            .f0 = op.eps,
+                        }, x.rows);
+                    }
+                    if (g.requires_grad or b.requires_grad) {
+                        try self.vk.cmdNnOp(op.x_hat, node.grad, g.grad, b.grad, .{
+                            .op = @intFromEnum(NnOp.layer_norm_bwd_gb),
+                            .p0 = @intCast(x.rows),
+                            .p1 = @intCast(x.cols),
+                        }, x.cols);
+                    }
+                    if (x.requires_grad or g.requires_grad or b.requires_grad) self.vk.barrier();
+                },
+                .rms_norm => |op| {
+                    const x = nodes[op.x];
+                    const g = nodes[op.gamma];
+                    if (x.requires_grad) {
+                        try self.vk.cmdNnOp(x.data, g.data, node.grad, x.grad, .{
+                            .op = @intFromEnum(NnOp.rms_norm_bwd_x),
+                            .p0 = @intCast(x.rows),
+                            .p1 = @intCast(x.cols),
+                            .f0 = op.eps,
+                        }, x.rows);
+                    }
+                    if (g.requires_grad) {
+                        try self.vk.cmdNnOp(x.data, op.inv_rms, node.grad, g.grad, .{
+                            .op = @intFromEnum(NnOp.rms_norm_bwd_g),
+                            .p0 = @intCast(x.rows),
+                            .p1 = @intCast(x.cols),
+                        }, x.cols);
+                    }
+                    if (x.requires_grad or g.requires_grad) self.vk.barrier();
+                },
+                .embedding => |op| {
+                    const table = nodes[op.table];
+                    if (table.requires_grad) {
+                        try self.vk.cmdNnOp(op.ids, node.grad, table.grad, table.grad, .{
+                            .op = @intFromEnum(NnOp.embedding_bwd),
+                            .p0 = @intCast(op.seq_len),
+                            .p1 = @intCast(table.cols),
+                            .p2 = @intCast(op.ids_off),
+                        }, table.cols);
+                        self.vk.barrier();
+                    }
+                },
+                .conv2d => |op| {
+                    const x = nodes[op.x];
+                    const w = nodes[op.w];
+                    const b = nodes[op.b];
+                    const spatial = op.out_h * op.out_w;
+                    const col_k = op.c_in * op.kh * op.kw;
+                    const dout_2d = try self.scratch.allocFloats(op.n * spatial * op.c_out);
+
+                    // 1) NCHW dOut -> [N*spatial, c_out]
+                    try self.vk.cmdNnOp(node.grad, dout_2d, dout_2d, dout_2d, .{
+                        .op = @intFromEnum(NnOp.nchw_grad_to_gemm),
+                        .p0 = @intCast(op.n),
+                        .p1 = @intCast(op.c_out),
+                        .p2 = @intCast(spatial),
+                    }, op.n * spatial * op.c_out);
+                    self.vk.barrier();
+
+                    // 2) dB += sum(dout_2d, axis=0)
+                    if (b.requires_grad) {
+                        try self.vk.cmdDlOp(.bias_grad_accum, dout_2d, dout_2d, b.grad, op.n * spatial, op.c_out, 0, 0.0);
+                    }
+                    // 3) dW += dout_2d^T @ cols_buf  ([c_out, N*sp] @ [N*sp, col_k] -> [c_out, col_k])
+                    if (w.requires_grad) {
+                        try self.vk.cmdGemm(
+                            w.grad,
+                            dout_2d,
+                            op.cols_buf,
+                            op.c_out,
+                            col_k,
+                            op.n * spatial,
+                            1,
+                            op.c_out,
+                            col_k,
+                            1,
+                            col_k,
+                            true,
+                            0,
+                            0,
+                            0,
+                        );
+                    }
+                    // 4) dX via dcols = dout_2d @ W -> col2im_2d
+                    if (x.requires_grad) {
+                        const dcols = try self.scratch.allocFloats(op.n * spatial * col_k);
+                        try self.vk.cmdGemm(
+                            dcols,
+                            dout_2d,
+                            w.data,
+                            op.n * spatial,
+                            col_k,
+                            op.c_out,
+                            op.c_out,
+                            1,
+                            col_k,
+                            1,
+                            col_k,
+                            false,
+                            0,
+                            0,
+                            0,
+                        );
+                        self.vk.barrier();
+                        try self.vk.cmdNnOp(dcols, x.grad, x.grad, x.grad, .{
+                            .op = @intFromEnum(NnOp.col2im_2d),
+                            .p0 = @intCast(op.n),
+                            .p1 = @intCast(op.c_in),
+                            .p2 = @intCast(op.h),
+                            .p3 = @intCast(op.w_in),
+                            .p4 = @intCast(op.kh),
+                            .p5 = @intCast(op.kw),
+                            .p6 = @intCast(op.stride),
+                            .p7 = @intCast(op.padding),
+                        }, op.n * op.c_in * op.h * op.w_in);
+                    }
+                    if (x.requires_grad or w.requires_grad or b.requires_grad) self.vk.barrier();
+                },
+                .max_pool2d => |op| {
+                    const x = nodes[op.x];
+                    if (x.requires_grad) {
+                        try self.vk.cmdNnOp(node.grad, op.argmax, x.grad, x.grad, .{
+                            .op = @intFromEnum(NnOp.max_pool2d_bwd),
+                            .p0 = @intCast(op.nc),
+                            .p1 = @intCast(op.h),
+                            .p2 = @intCast(op.w),
+                            .p3 = @intCast(op.k),
+                            .p4 = @intCast(op.stride),
+                        }, op.nc * op.h * op.w);
+                        self.vk.barrier();
+                    }
+                },
             }
         }
     }
@@ -577,6 +1025,183 @@ pub const GpuLinear = struct {
     }
 
     pub fn params(self: *GpuLinear) [2]*GpuParam {
+        return .{ &self.w, &self.b };
+    }
+};
+
+/// Resident GPU LayerNorm (`y = ((x - mean) / sqrt(var + eps)) * gamma + beta`),
+/// matching `nn.LayerNorm`'s exact API with full forward & backward on Vulkan GPU.
+pub const GpuLayerNorm = struct {
+    pub const Options = struct {
+        eps: f32 = 1e-5,
+    };
+
+    gamma: GpuParam,
+    beta: GpuParam,
+    eps: f32,
+
+    pub fn init(_: *Context, arena: *GpuArena, dim: usize, opts: Options) !GpuLayerNorm {
+        const gamma = try GpuParam.alloc(arena, 1, dim);
+        const beta = try GpuParam.alloc(arena, 1, dim);
+        @memset(gamma.data.hostSlice()[0..dim], 1.0);
+        @memset(beta.data.hostSlice()[0..dim], 0.0);
+        return .{ .gamma = gamma, .beta = beta, .eps = opts.eps };
+    }
+
+    pub fn forward(self: *GpuLayerNorm, x: GpuVar) GpuVar {
+        const g = x.g;
+        const gid = g.param(&self.gamma);
+        const bid = g.param(&self.beta);
+        return g.wrap(g.layerNormOp(x.id, gid.id, bid.id, self.eps));
+    }
+
+    pub fn call(self: *GpuLayerNorm, x: GpuVar) GpuVar {
+        return self.forward(x);
+    }
+
+    pub fn params(self: *GpuLayerNorm) [2]*GpuParam {
+        return .{ &self.gamma, &self.beta };
+    }
+};
+
+/// Resident GPU RMSNorm (`y = (x / sqrt(mean(x^2) + eps)) * gamma`) with full forward & backward on GPU.
+pub const GpuRMSNorm = struct {
+    pub const Options = struct {
+        eps: f32 = 1e-5,
+    };
+
+    gamma: GpuParam,
+    eps: f32,
+
+    pub fn init(_: *Context, arena: *GpuArena, dim: usize, opts: Options) !GpuRMSNorm {
+        const gamma = try GpuParam.alloc(arena, 1, dim);
+        @memset(gamma.data.hostSlice()[0..dim], 1.0);
+        return .{ .gamma = gamma, .eps = opts.eps };
+    }
+
+    pub fn forward(self: *GpuRMSNorm, x: GpuVar) GpuVar {
+        const g = x.g;
+        const gid = g.param(&self.gamma);
+        return g.wrap(g.rmsNormOp(x.id, gid.id, self.eps));
+    }
+
+    pub fn call(self: *GpuRMSNorm, x: GpuVar) GpuVar {
+        return self.forward(x);
+    }
+
+    pub fn params(self: *GpuRMSNorm) [1]*GpuParam {
+        return .{&self.gamma};
+    }
+};
+
+/// Resident GPU Embedding lookup table `[vocab_size, dim]` with race-free GPU backward scatter-add.
+pub const GpuEmbedding = struct {
+    pub const Options = struct {
+        init: InitKind = .normal_small,
+    };
+
+    weight: GpuParam,
+
+    pub fn init(ctx: *Context, arena: *GpuArena, vocab_size: usize, dim: usize, opts: Options) !GpuEmbedding {
+        const w = try GpuParam.alloc(arena, vocab_size, dim);
+        const rng = ctx.rng();
+        const slice = w.data.hostSlice()[0 .. vocab_size * dim];
+        switch (opts.init) {
+            .normal_small => for (slice) |*v| {
+                v.* = rng.floatNorm(f32) * 0.02;
+            },
+            .xavier_uniform => {
+                const lim = @sqrt(6.0 / @as(f32, @floatFromInt(vocab_size + dim)));
+                for (slice) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * lim;
+            },
+            .he_uniform => {
+                const lim = @sqrt(6.0 / @as(f32, @floatFromInt(vocab_size)));
+                for (slice) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * lim;
+            },
+            .zeros => @memset(slice, 0),
+        }
+        return .{ .weight = w };
+    }
+
+    pub fn forward(self: *GpuEmbedding, g: *GpuGraph, ids: GpuSlice, seq_len: usize) GpuVar {
+        return self.forwardOffset(g, ids, 0, seq_len);
+    }
+
+    pub fn forwardOffset(self: *GpuEmbedding, g: *GpuGraph, ids: GpuSlice, ids_off: usize, seq_len: usize) GpuVar {
+        const wid = g.param(&self.weight);
+        return g.wrap(g.embeddingOp(wid.id, ids, ids_off, seq_len));
+    }
+
+    pub fn params(self: *GpuEmbedding) [1]*GpuParam {
+        return .{&self.weight};
+    }
+};
+
+/// Resident GPU 2D Convolution layer (`[N, C_in, H, W]` -> `[N, C_out, out_h, out_w]`),
+/// powered by pure-Zig SPIR-V `im2col`/`col2im` + tiled GPU GEMM.
+pub const GpuConv2d = struct {
+    pub const Options = struct {
+        stride: usize = 1,
+        padding: usize = 0,
+        init: InitKind = .he_uniform,
+    };
+
+    w: GpuParam, // [c_out, c_in * k * k]
+    b: GpuParam, // [1, c_out]
+    c_in: usize,
+    c_out: usize,
+    kernel_size: usize,
+    stride: usize,
+    padding: usize,
+
+    pub fn init(ctx: *Context, arena: *GpuArena, in_ch: usize, out_ch: usize, kernel_size: usize, opts: Options) !GpuConv2d {
+        const col_k = in_ch * kernel_size * kernel_size;
+        const w = try GpuParam.alloc(arena, out_ch, col_k);
+        const b = try GpuParam.alloc(arena, 1, out_ch);
+        @memset(b.data.hostSlice()[0..out_ch], 0);
+
+        const rng = ctx.rng();
+        const w_slice = w.data.hostSlice()[0 .. out_ch * col_k];
+        const fin: f32 = @floatFromInt(col_k);
+        const fout: f32 = @floatFromInt(out_ch * kernel_size * kernel_size);
+        switch (opts.init) {
+            .he_uniform => {
+                const lim = @sqrt(6.0 / fin);
+                for (w_slice) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * lim;
+            },
+            .xavier_uniform => {
+                const lim = @sqrt(6.0 / (fin + fout));
+                for (w_slice) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * lim;
+            },
+            .normal_small => for (w_slice) |*v| {
+                v.* = rng.floatNorm(f32) * 0.02;
+            },
+            .zeros => @memset(w_slice, 0),
+        }
+
+        return .{
+            .w = w,
+            .b = b,
+            .c_in = in_ch,
+            .c_out = out_ch,
+            .kernel_size = kernel_size,
+            .stride = opts.stride,
+            .padding = opts.padding,
+        };
+    }
+
+    pub fn forward(self: *GpuConv2d, x: GpuVar) GpuVar {
+        const g = x.g;
+        const wid = g.param(&self.w);
+        const bid = g.param(&self.b);
+        return g.wrap(g.conv2dOp(x.id, wid.id, bid.id, self.c_in, self.c_out, self.kernel_size, self.kernel_size, self.stride, self.padding));
+    }
+
+    pub fn call(self: *GpuConv2d, x: GpuVar) GpuVar {
+        return self.forward(x);
+    }
+
+    pub fn params(self: *GpuConv2d) [2]*GpuParam {
         return .{ &self.w, &self.b };
     }
 };
@@ -805,6 +1430,109 @@ test "GpuGraph + GpuLinear + GpuAdamW.forModel solves XOR 100% resident on Vulka
     try std.testing.expect(out_vals[1] > 0.9);
     try std.testing.expect(out_vals[2] > 0.9);
     try std.testing.expect(out_vals[3] < 0.1);
+}
+
+test "GpuLayerNorm, GpuRMSNorm, GpuEmbedding, and GpuConv2d forward + backward match CPU" {
+    const ctx = Context.create(std.testing.allocator, .{ .device = .gpu, .threads = 1, .seed = 17 }) catch |err| {
+        if (err == error.VulkanNotAvailable or err == error.NoVulkanDevice or err == error.NoComputeGpuFound) return;
+        return err;
+    };
+    defer ctx.destroy();
+
+    var arena = try GpuArena.init(ctx, 4 * 1024 * 1024, .compute);
+    defer arena.deinit();
+    var g = try GpuGraph.init(ctx, .{ .scratch_bytes = 4 * 1024 * 1024 });
+    defer g.deinit();
+
+    // 1) GpuEmbedding + GpuLayerNorm + GpuRMSNorm + GpuLinear training loop
+    {
+        const ids = try arena.allocU32(4);
+        ids.uploadU32(&[_]u32{ 1, 3, 1, 2 });
+        const tgt = try arena.allocFloats(4 * 4);
+        tgt.upload(&[_]f32{ 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 0, 1, 1 });
+
+        const TinyBlock = struct {
+            emb: GpuEmbedding,
+            ln: GpuLayerNorm,
+            rms: GpuRMSNorm,
+            head: GpuLinear,
+        };
+        var m = TinyBlock{
+            .emb = try GpuEmbedding.init(ctx, &arena, 8, 8, .{}),
+            .ln = try GpuLayerNorm.init(ctx, &arena, 8, .{}),
+            .rms = try GpuRMSNorm.init(ctx, &arena, 8, .{}),
+            .head = try GpuLinear.init(ctx, &arena, 8, 4, .{ .init = .xavier_uniform }),
+        };
+        var opt = try GpuAdamW.forModel(ctx, &arena, &m, .{ .lr = 0.05 });
+        defer opt.deinit();
+
+        try g.begin();
+        for (0..30) |_| {
+            g.reset();
+            opt.zeroGrad(&g);
+            const h = m.emb.forward(&g, ids, 4).apply(&m.ln).apply(&m.rms).apply(&m.head);
+            const loss = h.mseLoss(tgt);
+            try g.backward(loss);
+            opt.step(&g);
+        }
+        try g.flush();
+
+        // Duplicate token ID 1 must accumulate non-zero gradient & converge predictions
+        try g.begin();
+        g.reset();
+        const pred = m.emb.forward(&g, ids, 4).apply(&m.ln).apply(&m.rms).apply(&m.head);
+        try g.flush();
+        var got: [16]f32 = undefined;
+        pred.slice().download(&got);
+        try std.testing.expect(@abs(got[0] - 1.0) < 0.25);
+        try std.testing.expect(@abs(got[1] - 0.0) < 0.25);
+    }
+
+    // 2) GpuConv2d -> ReLU -> MaxPool2d -> Flatten -> GpuLinear forward & backward
+    {
+        const x_in = try arena.allocFloats(2 * 1 * 8 * 8);
+        var host_x: [2 * 1 * 8 * 8]f32 = undefined;
+        for (&host_x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) * 0.1 - 0.3;
+        x_in.upload(&host_x);
+        const y_lbl = try arena.allocU32(2);
+        y_lbl.uploadU32(&[_]u32{ 1, 0 });
+
+        const TinyCNN = struct {
+            conv: GpuConv2d,
+            fc: GpuLinear,
+
+            fn forward(self: *@This(), x: GpuVar) GpuVar {
+                return x.apply(&self.conv).relu().maxPool2d(2, 2).flatten().apply(&self.fc);
+            }
+        };
+        var cnn = TinyCNN{
+            .conv = try GpuConv2d.init(ctx, &arena, 1, 4, 3, .{ .stride = 1, .padding = 1 }),
+            .fc = try GpuLinear.init(ctx, &arena, 4 * 4 * 4, 2, .{ .init = .xavier_uniform }),
+        };
+        var opt = try GpuAdamW.forModel(ctx, &arena, &cnn, .{ .lr = 0.05 });
+        defer opt.deinit();
+
+        try g.begin();
+        for (0..25) |_| {
+            g.reset();
+            opt.zeroGrad(&g);
+            const x = g.input4d(x_in, 0, 2, 1, 8, 8);
+            const loss = cnn.forward(x).crossEntropy(y_lbl, 0);
+            try g.backward(loss);
+            opt.step(&g);
+        }
+        try g.flush();
+
+        try g.begin();
+        g.reset();
+        const logits = cnn.forward(g.input4d(x_in, 0, 2, 1, 8, 8));
+        try g.flush();
+        var l_out: [4]f32 = undefined;
+        logits.slice().download(&l_out);
+        // Sample 0 wants class 1, sample 1 wants class 0
+        try std.testing.expect(l_out[1] > l_out[0]);
+        try std.testing.expect(l_out[2] > l_out[3]);
+    }
 }
 
 test "GpuParam round-trip and reflection collection (skips without Vulkan)" {

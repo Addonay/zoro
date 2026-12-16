@@ -1,6 +1,4 @@
-//! GAP DETECTOR: `zoro.ml.PolynomialFeatures` does not exist yet.
-//! `zig build missing` asserts this file still fails to compile.
-
+//! Polynomial & interaction feature expansion (`zoro.ml.PolynomialFeatures`).
 const std = @import("std");
 const zoro = @import("zoro");
 
@@ -22,6 +20,6 @@ pub fn main(init: std.process.Init) !void {
     const x_poly = try poly.fitTransform(x);
     defer ctx.freeTensor(x_poly);
 
-    try out.print("degree={d} in={d} out={d}\n", .{ poly.degree(), x.cols(), x_poly.cols() });
+    try out.print("degree={d} in={d} out={d}\n{f}", .{ poly.degree(), x.cols(), x_poly.cols(), x_poly });
     try out.flush();
 }

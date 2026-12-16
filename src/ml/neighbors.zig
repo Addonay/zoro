@@ -17,7 +17,7 @@ pub const KNNClassifier = struct {
 
     ctx: *Context,
     opts: Options,
-    x_train: Mat = undefined,
+    x_train: Mat = Mat.empty,
     y_train: []u32 = &.{},
     num_classes: usize = 0,
     fitted: bool = false,
@@ -128,7 +128,7 @@ pub const KNNRegressor = struct {
 
     ctx: *Context,
     opts: Options,
-    x_train: Mat = undefined,
+    x_train: Mat = Mat.empty,
     y_train: []f32 = &.{},
     fitted: bool = false,
 

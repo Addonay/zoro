@@ -1,6 +1,4 @@
-//! GAP DETECTOR: `Tensor.gather` does not exist yet - fancy indexing is missing.
-//! `zig build missing` asserts this file still fails to compile.
-
+//! Core tensor gather / index-select along any axis (`ctx.gather` / `Tensor.gather`).
 const std = @import("std");
 const zoro = @import("zoro");
 
@@ -13,14 +11,12 @@ pub fn main(init: std.process.Init) !void {
     const out = &w.interface;
 
     var data = [_]f32{ 10, 20, 30, 40, 50, 60 };
-    var x = try ctx.alloc(&.{ 3, 2 });
-    defer ctx.freeTensor(x);
-    @memcpy(x.data, &data);
+    const x = ctx.tensor(&.{ 3, 2 }, &data);
 
     const idx = [_]usize{ 2, 0, 1 };
-    const gathered = try x.gather(&idx, 0);
+    const gathered = try ctx.gather(x, &idx, 0);
     defer ctx.freeTensor(gathered);
 
-    try out.print("gathered={any}\n", .{gathered.data});
+    try out.print("gathered dims={any} data={any}\n", .{ gathered.dims(), gathered.data });
     try out.flush();
 }

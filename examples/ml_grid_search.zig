@@ -1,6 +1,4 @@
-//! GAP DETECTOR: `zoro.ml.GridSearchCV` does not exist yet.
-//! `zig build missing` asserts this file still fails to compile.
-
+//! Exhaustive CV hyperparameter search (`zoro.ml.GridSearchCV`) with automatic stratification & refit.
 const std = @import("std");
 const zoro = @import("zoro");
 
@@ -16,13 +14,17 @@ pub fn main(init: std.process.Init) !void {
     const y = [_]u32{ 0, 0, 0, 1, 1, 1 };
     const x = ctx.tensor(&.{ 6, 2 }, &x_data);
 
-    var search = try zoro.ml.GridSearchCV(zoro.ml.LogisticRegression).init(ctx, .{ .cv = 3 });
+    var search = zoro.ml.GridSearchCV(zoro.ml.LogisticRegression).init(ctx, .{ .cv = 3 });
     defer search.deinit();
 
-    try search.addCandidate(.{ .lr = 0.1, .epochs = 50 });
+    try search.addCandidate(.{ .lr = 0.01, .epochs = 10 });
     try search.addCandidate(.{ .lr = 0.5, .epochs = 200 });
 
     try search.fit(x, &y);
-    try out.print("best={any} score={d:.3}\n", .{ search.bestParams(), search.bestScore() });
+    try out.print("best={any} cv_score={d:.3} refit_score={d:.3}\n", .{
+        search.bestParams(),
+        search.bestScore(),
+        try search.score(x, &y),
+    });
     try out.flush();
 }

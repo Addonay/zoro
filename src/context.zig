@@ -145,6 +145,22 @@ pub const Context = struct {
         return Mat.fromSlice(shape, data);
     }
 
+    pub fn concat(self: *Context, tensors: []const Mat, axis: usize) !Mat {
+        return Mat.concat(self.allocator, tensors, axis);
+    }
+
+    pub fn stack(self: *Context, tensors: []const Mat, axis: usize) !Mat {
+        return Mat.stack(self.allocator, tensors, axis);
+    }
+
+    pub fn gather(self: *Context, t: Mat, indices: []const usize, axis: usize) !Mat {
+        return t.gather(self.allocator, indices, axis);
+    }
+
+    pub fn pad(self: *Context, t: Mat, pads: []const [2]usize, pad_val: f32) !Mat {
+        return t.pad(self.allocator, pads, pad_val);
+    }
+
     pub fn free(self: *Context, slice: anytype) void {
         self.allocator.free(slice);
     }

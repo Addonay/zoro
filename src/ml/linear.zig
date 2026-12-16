@@ -263,6 +263,139 @@ pub const LogisticRegression = struct {
     }
 };
 
+/// L1-regularized Lasso (and ElasticNet when `l1_ratio < 1.0`) linear regression solved
+/// via fast cyclic Coordinate Descent with O(N) incremental residual updates:
+/// `min (1 / 2N) ||Xw + b - y||^2 + alpha * (l1_ratio * ||w||_1 + 0.5 * (1 - l1_ratio) * ||w||_2^2)`.
+pub const Lasso = struct {
+    pub const Options = struct {
+        alpha: f32 = 0.01,
+        /// `1.0` = pure Lasso (L1), `< 1.0` = ElasticNet (L1 + L2).
+        l1_ratio: f32 = 1.0,
+        max_iter: usize = 1000,
+        tol: f32 = 1e-4,
+        fit_intercept: bool = true,
+    };
+
+    ctx: *Context,
+    opts: Options,
+    weights: []f32 = &.{},
+    intercept: f32 = 0,
+
+    pub fn init(ctx: *Context, opts: Options) Lasso {
+        return .{ .ctx = ctx, .opts = opts };
+    }
+
+    pub fn deinit(self: *Lasso) void {
+        if (self.weights.len > 0) self.ctx.allocator.free(self.weights);
+        self.weights = &.{};
+        self.intercept = 0;
+    }
+
+    fn softThreshold(z: f32, gamma: f32) f32 {
+        if (z > gamma) return z - gamma;
+        if (z < -gamma) return z + gamma;
+        return 0.0;
+    }
+
+    pub fn fit(self: *Lasso, x: Mat, y: []const f32) !void {
+        std.debug.assert(x.rank == 2 and x.isContiguous() and x.rows() == y.len and x.rows() > 0);
+        self.deinit();
+
+        const alloc = self.ctx.allocator;
+        const n = x.rows();
+        const d = x.cols();
+        const nf: f32 = @floatFromInt(n);
+
+        // Store column-major copy of X (centered if fit_intercept) for contiguous SIMD inner loops!
+        const x_cols = try alloc.alloc(f32, d * n);
+        defer alloc.free(x_cols);
+        const x_means = try alloc.alloc(f32, d);
+        defer alloc.free(x_means);
+        const col_sq = try alloc.alloc(f32, d);
+        defer alloc.free(col_sq);
+        const residuals = try alloc.alloc(f32, n);
+        defer alloc.free(residuals);
+
+        var y_mean: f32 = 0;
+        if (self.opts.fit_intercept) {
+            y_mean = ops.sumSlice(f32, y) / nf;
+        }
+        for (0..n) |i| residuals[i] = y[i] - y_mean;
+
+        for (0..d) |j| {
+            const col = x_cols[j * n .. (j + 1) * n];
+            var mean_j: f32 = 0;
+            for (0..n) |i| {
+                const v = x.get2(i, j);
+                col[i] = v;
+                mean_j += v;
+            }
+            if (self.opts.fit_intercept) {
+                mean_j /= nf;
+                for (col) |*v| v.* -= mean_j;
+            } else {
+                mean_j = 0;
+            }
+            x_means[j] = mean_j;
+            col_sq[j] = ops.dot(f32, col, col) / nf;
+        }
+
+        self.weights = try alloc.alloc(f32, d);
+        @memset(self.weights, 0);
+
+        const l1 = self.opts.alpha * self.opts.l1_ratio;
+        const l2 = self.opts.alpha * (1.0 - self.opts.l1_ratio);
+
+        for (0..self.opts.max_iter) |_| {
+            var max_change: f32 = 0;
+            for (0..d) |j| {
+                const denom = col_sq[j] + l2;
+                if (denom <= 1e-12) continue;
+
+                const col = x_cols[j * n .. (j + 1) * n];
+                const old_w = self.weights[j];
+                // rho = (1/N) * col^T (residuals + old_w * col) = (1/N) * col^T r + old_w * col_sq[j]
+                const rho = ops.dot(f32, col, residuals) / nf + old_w * col_sq[j];
+                const new_w = softThreshold(rho, l1) / denom;
+                const delta = new_w - old_w;
+                if (delta != 0.0) {
+                    self.weights[j] = new_w;
+                    ops.axpy(f32, -delta, col, residuals);
+                    max_change = @max(max_change, @abs(delta));
+                }
+            }
+            if (max_change < self.opts.tol) break;
+        }
+
+        self.intercept = if (self.opts.fit_intercept) y_mean - ops.dot(f32, x_means, self.weights) else 0.0;
+    }
+
+    pub fn nonzeroCount(self: Lasso) usize {
+        var count: usize = 0;
+        for (self.weights) |w| {
+            if (@abs(w) > 1e-6) count += 1;
+        }
+        return count;
+    }
+
+    pub fn predictInto(self: Lasso, x: Mat, out: []f32) void {
+        std.debug.assert(x.rank == 2 and x.isContiguous() and x.rows() == out.len and x.cols() == self.weights.len);
+        for (0..x.rows()) |i| out[i] = ops.dot(f32, x.rowSlice(i), self.weights) + self.intercept;
+    }
+
+    pub fn predict(self: Lasso, x: Mat) ![]f32 {
+        const out = try self.ctx.allocator.alloc(f32, x.rows());
+        self.predictInto(x, out);
+        return out;
+    }
+
+    pub fn score(self: Lasso, x: Mat, y: []const f32) !f32 {
+        const preds = try self.predict(x);
+        defer self.ctx.free(preds);
+        return metrics.r2Score(y, preds);
+    }
+};
+
 test "LinearRegression and LogisticRegression Context API" {
     const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
     defer ctx.destroy();
@@ -348,4 +481,29 @@ test "LogisticRegression multiclass probabilities are normalized and labeled" {
     const labels = try clf.predict(x);
     defer ctx.free(labels);
     for (labels) |lbl| try std.testing.expect(lbl < 3);
+}
+
+test "Lasso coordinate descent recovers sparse signal and zeros out noise features" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 3 });
+    defer ctx.destroy();
+    const rng = ctx.rng();
+
+    const n = 96;
+    const x = try ctx.alloc(&.{ n, 4 });
+    defer ctx.freeTensor(x);
+    const y = try ctx.allocator.alloc(f32, n);
+    defer ctx.free(y);
+    for (0..n) |i| {
+        for (0..4) |j| x.at2(i, j).* = rng.float(f32) * 2.0 - 1.0;
+        y[i] = 3.0 * x.get2(i, 0) - 2.0 * x.get2(i, 1) + 0.05 * rng.floatNorm(f32);
+    }
+
+    var lasso = Lasso.init(ctx, .{ .alpha = 0.05, .max_iter = 500 });
+    defer lasso.deinit();
+    try lasso.fit(x, y);
+
+    try std.testing.expect((try lasso.score(x, y)) > 0.98);
+    try std.testing.expectEqual(@as(usize, 2), lasso.nonzeroCount());
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), lasso.weights[2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), lasso.weights[3], 1e-6);
 }

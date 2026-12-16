@@ -1,7 +1,4 @@
-//! GAP DETECTOR: `zoro.ml.saveModel` / `zoro.ml.loadModel` do not exist yet
-//! (`zoro.io` only persists `zoro.nn` models). `zig build missing` asserts this
-//! file still fails to compile.
-
+//! Generic comptime-reflective ML model persistence (`zoro.ml.saveModel` / `zoro.ml.loadModel`).
 const std = @import("std");
 const zoro = @import("zoro");
 
@@ -21,13 +18,17 @@ pub fn main(init: std.process.Init) !void {
     defer lr.deinit();
     try lr.fit(x, &y);
 
-    const path = "/tmp/opencode/linear_regression.zoro";
+    const path = "/tmp/zoro_linear_regression.zml";
     try zoro.ml.saveModel(init.io, ctx, path, &lr);
+    defer std.Io.Dir.cwd().deleteFile(init.io, path) catch {};
 
     var restored = zoro.ml.LinearRegression.init(ctx, .{});
     defer restored.deinit();
     try zoro.ml.loadModel(init.io, ctx, path, &restored);
 
-    try out.print("restored R2={d:.4}\n", .{try restored.score(x, &y)});
+    try out.print("original R2={d:.4} restored R2={d:.4}\n", .{
+        try lr.score(x, &y),
+        try restored.score(x, &y),
+    });
     try out.flush();
 }

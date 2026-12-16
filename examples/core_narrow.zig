@@ -1,7 +1,4 @@
-//! GAP DETECTOR: `Tensor.narrow` (range slicing along one axis) does not exist yet -
-//! only `sliceRows` for contiguous 2D row ranges ships.
-//! `zig build missing` asserts this file still fails to compile.
-
+//! Zero-copy axis range slicing (`Tensor.narrow`), chainable across multiple axes without allocation.
 const std = @import("std");
 const zoro = @import("zoro");
 
@@ -21,8 +18,8 @@ pub fn main(init: std.process.Init) !void {
     const rows = x.narrow(0, 2, 3);
     try out.print("narrow rows dims={any}\n", .{rows.dims()});
 
-    // Columns 1..3 -> [3, 2]
+    // Columns 1..3 -> [3, 2] (still zero-copy!)
     const cols = rows.narrow(1, 1, 2);
-    try out.print("narrow cols dims={any} first={d}\n", .{ cols.dims(), cols.get2(0, 0) });
+    try out.print("narrow cols dims={any} first={d:.1}\n", .{ cols.dims(), cols.get2(0, 0) });
     try out.flush();
 }

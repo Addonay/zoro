@@ -1,6 +1,4 @@
-//! GAP DETECTOR: `zoro.nn.LSTM` does not exist yet (only the `GRUCell` recurrent layer ships).
-//! `zig build missing` asserts this file still fails to compile.
-
+//! Fused 4-gate sequence LSTM (`zoro.nn.LSTM`) with automatic zero state initialization and full backprop.
 const std = @import("std");
 const zoro = @import("zoro");
 
@@ -20,17 +18,20 @@ pub fn main(init: std.process.Init) !void {
 
     var x_buf: [3 * 4]f32 = undefined;
     for (&x_buf, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 5)) * 0.1 - 0.2;
-    var h_buf = [_]f32{0} * *8;
-    var c_buf = [_]f32{0} * *8;
-
     const x = tape.input(ctx.tensor(&.{ 3, 4 }, &x_buf));
-    const h0 = tape.input(ctx.tensor(&.{1}, &h_buf));
-    const c0 = tape.input(ctx.tensor(&.{1}, &c_buf));
 
-    const state = lstm.forward(x, h0, c0);
-    const loss = state.h.mseLoss(try ctx.zeros(&.{ 1, 8 }));
+    const tgt = try ctx.zeros(&.{ 1, 8 });
+    defer ctx.freeTensor(tgt);
+
+    // Passing null for (h0, c0) automatically zero-initializes states on the tape.
+    const state = lstm.forward(x, null, null);
+    const loss = state.h.mseLoss(tgt);
     try tape.backward(loss);
 
-    try out.print("LSTM final hidden dims={any} loss={d:.4}\n", .{ state.h.dims(), try loss.item() });
+    try out.print("LSTM output={any} final_h={any} loss={d:.4}\n", .{
+        state.output.dims(),
+        state.h.dims(),
+        try loss.item(),
+    });
     try out.flush();
 }

@@ -125,7 +125,7 @@ pub const RbfSVC = struct {
     opts: Options,
     gamma: f32 = 0,
     num_classes: usize = 0,
-    support_x: Mat = undefined,
+    support_x: Mat = Mat.empty,
     alphas_y: []f32 = &.{},
     biases: []f32 = &.{},
     fitted: bool = false,

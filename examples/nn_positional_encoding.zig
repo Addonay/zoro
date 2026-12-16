@@ -1,6 +1,4 @@
-//! GAP DETECTOR: `zoro.nn.PositionalEncoding` does not exist yet.
-//! `zig build missing` asserts this file still fails to compile.
-
+//! Sinusoidal & learnable Positional Encoding (`zoro.nn.PositionalEncoding`) for 2D & 3D tensors.
 const std = @import("std");
 const zoro = @import("zoro");
 
@@ -12,7 +10,7 @@ pub fn main(init: std.process.Init) !void {
     var w = std.Io.File.stdout().writer(init.io, &out_buf);
     const out = &w.interface;
 
-    var pos = zoro.nn.PositionalEncoding.init(ctx, .{ .max_len = 64, .dim = 16 });
+    var pos = try zoro.nn.PositionalEncoding.init(ctx, .{ .max_len = 64, .dim = 16, .mode = .sinusoidal });
     defer pos.deinit();
 
     var tape = zoro.nn.Tape.init(ctx);
@@ -23,6 +21,7 @@ pub fn main(init: std.process.Init) !void {
     const tokens = tape.input(ctx.tensor(&.{ 5, 16 }, &tok_buf));
 
     const y = pos.forward(tokens);
+    try tape.check();
     try out.print("positional encoding dims={any} first={d:.3}\n", .{ y.dims(), y.value().get2(0, 0) });
     try out.flush();
 }

@@ -93,6 +93,14 @@ pub const SGD = struct {
             }
         }
     }
+
+    pub fn saveState(self: *const SGD, io: std.Io, ctx: *Context, path: []const u8) !void {
+        try saveStateFn(io, ctx, path, self);
+    }
+
+    pub fn loadState(self: *SGD, io: std.Io, ctx: *Context, path: []const u8) !void {
+        try loadStateFn(io, ctx, path, self);
+    }
 };
 
 /// AdamW optimizer (decoupled weight decay + bias-corrected first & second moments).
@@ -204,7 +212,149 @@ pub const AdamW = struct {
             }
         }
     }
+
+    pub fn saveState(self: *const AdamW, io: std.Io, ctx: *Context, path: []const u8) !void {
+        try saveStateFn(io, ctx, path, self);
+    }
+
+    pub fn loadState(self: *AdamW, io: std.Io, ctx: *Context, path: []const u8) !void {
+        try loadStateFn(io, ctx, path, self);
+    }
 };
+
+const opt_magic = "ZOPT";
+const opt_format_version: u32 = 1;
+
+fn appendInt(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, comptime I: type, v: I) !void {
+    var tmp: [@sizeOf(I)]u8 = undefined;
+    std.mem.writeInt(I, &tmp, v, .little);
+    try buf.appendSlice(alloc, &tmp);
+}
+
+fn readInt(comptime I: type, data: []const u8, pos: *usize) !I {
+    if (pos.* + @sizeOf(I) > data.len) return error.TruncatedOptimizerState;
+    const v = std.mem.readInt(I, data[pos.*..][0..@sizeOf(I)], .little);
+    pos.* += @sizeOf(I);
+    return v;
+}
+
+/// Encodes `AdamW` or `SGD` optimizer state (step count, hyperparams, moments/velocities) into a byte buffer.
+pub fn encodeState(ctx: *Context, opt_ptr: anytype) ![]u8 {
+    const T = std.meta.Child(@TypeOf(opt_ptr));
+    const alloc = ctx.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(alloc);
+
+    try buf.appendSlice(alloc, opt_magic);
+    try appendInt(&buf, alloc, u32, opt_format_version);
+
+    if (T == AdamW) {
+        try appendInt(&buf, alloc, u32, 1); // kind = AdamW
+        try appendInt(&buf, alloc, u64, opt_ptr.t);
+        try appendInt(&buf, alloc, u32, @bitCast(opt_ptr.opts.lr));
+        try appendInt(&buf, alloc, u32, @bitCast(opt_ptr.opts.beta1));
+        try appendInt(&buf, alloc, u32, @bitCast(opt_ptr.opts.beta2));
+        try appendInt(&buf, alloc, u32, @bitCast(opt_ptr.opts.eps));
+        try appendInt(&buf, alloc, u32, @bitCast(opt_ptr.opts.weight_decay));
+        try appendInt(&buf, alloc, u32, @intCast(opt_ptr.params.len));
+        for (0..opt_ptr.params.len) |i| {
+            try appendInt(&buf, alloc, u64, opt_ptr.m[i].len);
+            try buf.appendSlice(alloc, std.mem.sliceAsBytes(opt_ptr.m[i]));
+            try buf.appendSlice(alloc, std.mem.sliceAsBytes(opt_ptr.v[i]));
+        }
+    } else if (T == SGD) {
+        try appendInt(&buf, alloc, u32, 0); // kind = SGD
+        try appendInt(&buf, alloc, u32, @bitCast(opt_ptr.opts.lr));
+        try appendInt(&buf, alloc, u32, @bitCast(opt_ptr.opts.momentum));
+        try appendInt(&buf, alloc, u32, @bitCast(opt_ptr.opts.weight_decay));
+        try appendInt(&buf, alloc, u32, @intCast(opt_ptr.params.len));
+        try appendInt(&buf, alloc, u32, @intCast(opt_ptr.velocities.len));
+        for (opt_ptr.velocities) |vel| {
+            try appendInt(&buf, alloc, u64, vel.len);
+            try buf.appendSlice(alloc, std.mem.sliceAsBytes(vel));
+        }
+    } else {
+        @compileError("Unsupported optimizer type for encodeState: " ++ @typeName(T));
+    }
+
+    return buf.toOwnedSlice(alloc);
+}
+
+/// Decodes a saved optimizer state buffer back into an initialized `AdamW` or `SGD` optimizer.
+pub fn decodeState(bytes: []const u8, opt_ptr: anytype) !void {
+    const T = std.meta.Child(@TypeOf(opt_ptr));
+    if (bytes.len < 12 or !std.mem.eql(u8, bytes[0..4], opt_magic)) return error.InvalidOptimizerState;
+    var pos: usize = 4;
+    const ver = try readInt(u32, bytes, &pos);
+    if (ver != opt_format_version) return error.UnsupportedOptimizerStateVersion;
+    const kind = try readInt(u32, bytes, &pos);
+
+    if (T == AdamW) {
+        if (kind != 1) return error.OptimizerKindMismatch;
+        const t_val: usize = @intCast(try readInt(u64, bytes, &pos));
+        const lr: f32 = @bitCast(try readInt(u32, bytes, &pos));
+        const b1: f32 = @bitCast(try readInt(u32, bytes, &pos));
+        const b2: f32 = @bitCast(try readInt(u32, bytes, &pos));
+        const eps: f32 = @bitCast(try readInt(u32, bytes, &pos));
+        const wd: f32 = @bitCast(try readInt(u32, bytes, &pos));
+        const n_params: usize = try readInt(u32, bytes, &pos);
+        if (n_params != opt_ptr.params.len) return error.ParameterCountMismatch;
+
+        for (0..n_params) |i| {
+            const len: usize = @intCast(try readInt(u64, bytes, &pos));
+            if (len != opt_ptr.m[i].len) return error.ShapeMismatch;
+            const blen = len * @sizeOf(f32);
+            if (pos + 2 * blen > bytes.len) return error.TruncatedOptimizerState;
+            @memcpy(std.mem.sliceAsBytes(opt_ptr.m[i]), bytes[pos .. pos + blen]);
+            pos += blen;
+            @memcpy(std.mem.sliceAsBytes(opt_ptr.v[i]), bytes[pos .. pos + blen]);
+            pos += blen;
+        }
+        opt_ptr.t = t_val;
+        opt_ptr.opts = .{ .lr = lr, .beta1 = b1, .beta2 = b2, .eps = eps, .weight_decay = wd };
+    } else if (T == SGD) {
+        if (kind != 0) return error.OptimizerKindMismatch;
+        const lr: f32 = @bitCast(try readInt(u32, bytes, &pos));
+        const mom: f32 = @bitCast(try readInt(u32, bytes, &pos));
+        const wd: f32 = @bitCast(try readInt(u32, bytes, &pos));
+        const n_params: usize = try readInt(u32, bytes, &pos);
+        const n_vel: usize = try readInt(u32, bytes, &pos);
+        if (n_params != opt_ptr.params.len or n_vel != opt_ptr.velocities.len) return error.ParameterCountMismatch;
+        for (opt_ptr.velocities) |vel| {
+            const len: usize = @intCast(try readInt(u64, bytes, &pos));
+            if (len != vel.len) return error.ShapeMismatch;
+            const blen = len * @sizeOf(f32);
+            if (pos + blen > bytes.len) return error.TruncatedOptimizerState;
+            @memcpy(std.mem.sliceAsBytes(vel), bytes[pos .. pos + blen]);
+            pos += blen;
+        }
+        opt_ptr.opts = .{ .lr = lr, .momentum = mom, .weight_decay = wd };
+    } else {
+        @compileError("Unsupported optimizer type for decodeState: " ++ @typeName(T));
+    }
+}
+
+fn saveStateFn(io: std.Io, ctx: *Context, path: []const u8, opt_ptr: anytype) !void {
+    const bytes = try encodeState(ctx, opt_ptr);
+    defer ctx.free(bytes);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+}
+
+fn loadStateFn(io: std.Io, ctx: *Context, path: []const u8, opt_ptr: anytype) !void {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, ctx.allocator, .unlimited);
+    defer ctx.free(bytes);
+    try decodeState(bytes, opt_ptr);
+}
+
+/// Saves `AdamW` or `SGD` optimizer state (step count, moments/velocities, hyperparams) to disk.
+pub fn saveState(io: std.Io, ctx: *Context, path: []const u8, opt_ptr: anytype) !void {
+    try saveStateFn(io, ctx, path, opt_ptr);
+}
+
+/// Restores `AdamW` or `SGD` optimizer state from disk for exact training resumption.
+pub fn loadState(io: std.Io, ctx: *Context, path: []const u8, opt_ptr: anytype) !void {
+    try loadStateFn(io, ctx, path, opt_ptr);
+}
 
 /// Clips the global L2 norm of all parameter gradients in-place to `max_norm`.
 /// Returns the original total gradient norm before clipping.
@@ -278,6 +428,45 @@ test "AdamW minimizes quadratic objective" {
 
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), p.data.data[0], 1e-2);
     try std.testing.expectApproxEqAbs(@as(f32, -2.0), p.data.data[1], 1e-2);
+}
+
+test "AdamW and SGD encodeState/decodeState preserve exact training resumption" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1 });
+    defer ctx.destroy();
+
+    var p1 = try ag.Param.init(ctx, &.{4});
+    defer p1.deinit();
+    var p2 = try ag.Param.init(ctx, &.{4});
+    defer p2.deinit();
+    @memcpy(p1.data.data, &[_]f32{ 1, -2, 3, -4 });
+    @memcpy(p2.data.data, &[_]f32{ 1, -2, 3, -4 });
+
+    var opt1 = try AdamW.init(ctx, &.{&p1}, .{ .lr = 0.05 });
+    defer opt1.deinit();
+    var opt2 = try AdamW.init(ctx, &.{&p2}, .{ .lr = 0.05 });
+    defer opt2.deinit();
+
+    // Run 5 steps on opt1, snapshot state, restore into opt2, then step both and assert exact equality
+    for (0..5) |_| {
+        opt1.zeroGrad();
+        for (p1.data.data, p1.grad.data) |w, *g| g.* = 2.0 * w;
+        opt1.step();
+    }
+    @memcpy(p2.data.data, p1.data.data);
+
+    const blob = try encodeState(ctx, &opt1);
+    defer ctx.free(blob);
+    try decodeState(blob, &opt2);
+    try std.testing.expectEqual(opt1.t, opt2.t);
+
+    opt1.zeroGrad();
+    opt2.zeroGrad();
+    for (p1.data.data, p1.grad.data) |w, *g| g.* = 2.0 * w;
+    for (p2.data.data, p2.grad.data) |w, *g| g.* = 2.0 * w;
+    opt1.step();
+    opt2.step();
+
+    for (p1.data.data, p2.data.data) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-7);
 }
 
 test "SGD momentum converges and setLr updates the step size" {

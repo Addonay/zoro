@@ -1,6 +1,4 @@
-//! GAP DETECTOR: `Tensor.pad` does not exist yet - only conv layers have implicit padding.
-//! `zig build missing` asserts this file still fails to compile.
-
+//! Constant N-D tensor padding (`ctx.pad` / `Tensor.pad`).
 const std = @import("std");
 const zoro = @import("zoro");
 
@@ -16,9 +14,9 @@ pub fn main(init: std.process.Init) !void {
     defer ctx.freeTensor(x);
 
     // Zero-pad a [2, 3] matrix by 1 on every side -> [4, 5]
-    const padded = try x.pad(&.{ .{ 1, 1 }, .{ 1, 1 } }, 0.0);
+    const padded = try ctx.pad(x, &.{ .{ 1, 1 }, .{ 1, 1 } }, 0.0);
     defer ctx.freeTensor(padded);
 
-    try out.print("padded dims={any}\n", .{padded.dims()});
+    try out.print("padded dims={any}\n{f}", .{ padded.dims(), padded });
     try out.flush();
 }

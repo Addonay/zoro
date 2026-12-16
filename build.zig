@@ -34,6 +34,7 @@ pub fn build(b: *std.Build) void {
     const elemwise_spv = compileZigShader(b, "elemwise", "src/gpu/kernels/elemwise.zig");
     const dl_ops_spv = compileZigShader(b, "dl_ops", "src/gpu/kernels/dl_ops.zig");
     const optim_spv = compileZigShader(b, "optim", "src/gpu/kernels/optim.zig");
+    const nn_ops_spv = compileZigShader(b, "nn_ops", "src/gpu/kernels/nn_ops.zig");
 
     // Core library module exposed to downstream Zig packages
     const zoro_mod = b.addModule("zoro", .{
@@ -47,6 +48,7 @@ pub fn build(b: *std.Build) void {
     zoro_mod.addAnonymousImport("elemwise_spv", .{ .root_source_file = elemwise_spv });
     zoro_mod.addAnonymousImport("dl_ops_spv", .{ .root_source_file = dl_ops_spv });
     zoro_mod.addAnonymousImport("optim_spv", .{ .root_source_file = optim_spv });
+    zoro_mod.addAnonymousImport("nn_ops_spv", .{ .root_source_file = nn_ops_spv });
 
     // Unit tests (runs both CPU and live pure-Zig Vulkan GPU tests)
     const unit_tests = b.addTest(.{
@@ -94,6 +96,10 @@ pub fn build(b: *std.Build) void {
     const extended_examples = [_]struct { name: []const u8, path: []const u8 }{
         // core + context
         .{ .name = "core-tensor", .path = "examples/core_tensor.zig" },
+        .{ .name = "core-concat", .path = "examples/core_concat.zig" },
+        .{ .name = "core-gather", .path = "examples/core_gather.zig" },
+        .{ .name = "core-narrow", .path = "examples/core_narrow.zig" },
+        .{ .name = "core-pad", .path = "examples/core_pad.zig" },
         .{ .name = "core-gemm", .path = "examples/core_gemm.zig" },
         .{ .name = "core-ops", .path = "examples/core_ops.zig" },
         .{ .name = "core-quant", .path = "examples/core_quant.zig" },
@@ -101,23 +107,41 @@ pub fn build(b: *std.Build) void {
         .{ .name = "context-demo", .path = "examples/context_demo.zig" },
         // classical ML
         .{ .name = "ml-regression", .path = "examples/ml_regression.zig" },
+        .{ .name = "ml-lasso", .path = "examples/ml_lasso.zig" },
         .{ .name = "ml-classification", .path = "examples/ml_classification.zig" },
+        .{ .name = "ml-gaussian-nb", .path = "examples/ml_gaussian_nb.zig" },
         .{ .name = "ml-trees", .path = "examples/ml_trees.zig" },
         .{ .name = "ml-clustering", .path = "examples/ml_clustering.zig" },
+        .{ .name = "ml-dbscan", .path = "examples/ml_dbscan.zig" },
+        .{ .name = "ml-one-hot", .path = "examples/ml_one_hot.zig" },
+        .{ .name = "ml-polynomial", .path = "examples/ml_polynomial.zig" },
         .{ .name = "ml-pipeline-cv", .path = "examples/ml_pipeline_cv.zig" },
+        .{ .name = "ml-stratified-kfold", .path = "examples/ml_stratified_kfold.zig" },
+        .{ .name = "ml-grid-search", .path = "examples/ml_grid_search.zig" },
+        .{ .name = "ml-save-model", .path = "examples/ml_save_model.zig" },
         .{ .name = "ml-csv-metrics", .path = "examples/ml_csv_metrics.zig" },
         // deep learning
         .{ .name = "nn-autograd-basics", .path = "examples/nn_autograd_basics.zig" },
         .{ .name = "nn-layers", .path = "examples/nn_layers.zig" },
+        .{ .name = "nn-conv1d", .path = "examples/nn_conv1d.zig" },
+        .{ .name = "nn-sequential", .path = "examples/nn_sequential.zig" },
+        .{ .name = "nn-positional-encoding", .path = "examples/nn_positional_encoding.zig" },
+        .{ .name = "nn-embedding-bag", .path = "examples/nn_embedding_bag.zig" },
         .{ .name = "nn-attention", .path = "examples/nn_attention.zig" },
+        .{ .name = "nn-cross-attention", .path = "examples/nn_cross_attention.zig" },
         .{ .name = "nn-rnn", .path = "examples/nn_rnn.zig" },
+        .{ .name = "nn-lstm", .path = "examples/nn_lstm.zig" },
         .{ .name = "nn-losses", .path = "examples/nn_losses.zig" },
         .{ .name = "nn-optimizers", .path = "examples/nn_optimizers.zig" },
+        .{ .name = "nn-optimizer-state", .path = "examples/nn_optimizer_state.zig" },
         .{ .name = "nn-data-io", .path = "examples/nn_data_io.zig" },
         // GPU
         .{ .name = "gpu-graph-train", .path = "examples/gpu_graph_train.zig" },
         .{ .name = "gpu-arena", .path = "examples/gpu_arena.zig" },
         .{ .name = "gpu-gemm-elemwise", .path = "examples/gpu_gemm_elemwise.zig" },
+        .{ .name = "gpu-conv2d", .path = "examples/gpu_conv2d.zig" },
+        .{ .name = "gpu-embedding", .path = "examples/gpu_embedding.zig" },
+        .{ .name = "gpu-layer-norm", .path = "examples/gpu_layer_norm.zig" },
         // end-to-end
         .{ .name = "e2e-iris", .path = "examples/end_to_end_iris.zig" },
         .{ .name = "e2e-mnist-cnn", .path = "examples/end_to_end_mnist_cnn.zig" },
@@ -145,51 +169,5 @@ pub fn build(b: *std.Build) void {
         run_cmd.addPassthruArgs();
         const run = b.step(b.fmt("run-{s}", .{ex.name}), b.fmt("Run example {s}", .{ex.name}));
         run.dependOn(&run_cmd.step);
-    }
-
-    // Gap detector: aspirational examples that use APIs which are intentionally not
-    // implemented yet. Each compile is EXPECTED to fail with a diagnostic containing
-    // the listed needle, so `zig build missing` succeeds while the gap exists and
-    // starts failing the moment the API lands (at which point the example should be
-    // promoted to a regular example).
-    const missing_examples = [_]struct { name: []const u8, path: []const u8, needle: []const u8 }{
-        .{ .name = "missing-ml-gaussian-nb", .path = "examples/missing/ml_gaussian_nb.zig", .needle = "GaussianNB" },
-        .{ .name = "missing-ml-dbscan", .path = "examples/missing/ml_dbscan.zig", .needle = "DBSCAN" },
-        .{ .name = "missing-ml-one-hot", .path = "examples/missing/ml_one_hot.zig", .needle = "OneHotEncoder" },
-        .{ .name = "missing-ml-lasso", .path = "examples/missing/ml_lasso.zig", .needle = "Lasso" },
-        .{ .name = "missing-ml-stratified-kfold", .path = "examples/missing/ml_stratified_kfold.zig", .needle = "StratifiedKFold" },
-        .{ .name = "missing-ml-grid-search", .path = "examples/missing/ml_grid_search.zig", .needle = "GridSearchCV" },
-        .{ .name = "missing-ml-polynomial", .path = "examples/missing/ml_polynomial.zig", .needle = "PolynomialFeatures" },
-        .{ .name = "missing-ml-save-model", .path = "examples/missing/ml_save_model.zig", .needle = "saveModel" },
-        .{ .name = "missing-nn-lstm", .path = "examples/missing/nn_lstm.zig", .needle = "LSTM" },
-        .{ .name = "missing-nn-conv1d", .path = "examples/missing/nn_conv1d.zig", .needle = "Conv1d" },
-        .{ .name = "missing-nn-positional-encoding", .path = "examples/missing/nn_positional_encoding.zig", .needle = "PositionalEncoding" },
-        .{ .name = "missing-nn-sequential", .path = "examples/missing/nn_sequential.zig", .needle = "Sequential" },
-        .{ .name = "missing-nn-cross-attention", .path = "examples/missing/nn_cross_attention.zig", .needle = "CrossAttention" },
-        .{ .name = "missing-nn-optimizer-state", .path = "examples/missing/nn_optimizer_state.zig", .needle = "saveState" },
-        .{ .name = "missing-nn-embedding-bag", .path = "examples/missing/nn_embedding_bag.zig", .needle = "EmbeddingBag" },
-        .{ .name = "missing-gpu-conv2d", .path = "examples/missing/gpu_conv2d.zig", .needle = "Conv2d" },
-        .{ .name = "missing-gpu-embedding", .path = "examples/missing/gpu_embedding.zig", .needle = "Embedding" },
-        .{ .name = "missing-gpu-layer-norm", .path = "examples/missing/gpu_layer_norm.zig", .needle = "LayerNorm" },
-        .{ .name = "missing-core-concat", .path = "examples/missing/core_concat.zig", .needle = "concat" },
-        .{ .name = "missing-core-gather", .path = "examples/missing/core_gather.zig", .needle = "gather" },
-        .{ .name = "missing-core-pad", .path = "examples/missing/core_pad.zig", .needle = "pad" },
-        .{ .name = "missing-core-narrow", .path = "examples/missing/core_narrow.zig", .needle = "narrow" },
-    };
-    for (missing_examples) |ex| {
-        const mod = b.createModule(.{
-            .root_source_file = b.path(ex.path),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{
-                .{ .name = "zoro", .module = zoro_mod },
-            },
-        });
-        const exe = b.addExecutable(.{ .name = ex.name, .root_module = mod });
-        // These are expected to fail to compile. Use `examples/missing/check.sh`
-        // to compile them all and classify each error (gap vs. promote vs. other).
-        const check = b.step(b.fmt("check-{s}", .{ex.name}), b.fmt("Compile gap example {s} (expected to fail: {s})", .{ ex.name, ex.needle }));
-        check.dependOn(&exe.step);
     }
 }

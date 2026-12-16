@@ -1,7 +1,4 @@
-//! GAP DETECTOR: `zoro.nn.CrossAttention` does not exist yet - `MultiHeadAttention`
-//! only does self-attention, there is no decoder cross-attention layer.
-//! `zig build missing` asserts this file still fails to compile.
-
+//! Multi-Head Encoder-Decoder Cross-Attention (`zoro.nn.CrossAttention`) over distinct sequence lengths.
 const std = @import("std");
 const zoro = @import("zoro");
 
@@ -27,8 +24,8 @@ pub fn main(init: std.process.Init) !void {
     const dec = tape.input(ctx.tensor(&.{ 3, 8 }, &dec_buf));
     const enc = tape.input(ctx.tensor(&.{ 5, 8 }, &enc_buf));
 
-    // Queries from the decoder, keys/values from the encoder.
     const y = xattn.forward(dec, enc);
+    try tape.check();
     try out.print("cross-attention dims={any}\n", .{y.dims()});
     try out.flush();
 }

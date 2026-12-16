@@ -13,7 +13,7 @@ pub const KMeans = struct {
 
     ctx: *Context,
     opts: Options,
-    centroids: Mat = undefined,
+    centroids: Mat = Mat.empty,
     has_centroids: bool = false,
     inertia: f32 = 0,
 
