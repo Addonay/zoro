@@ -1,0 +1,1635 @@
+const std = @import("std");
+const Mat = @import("../core/tensor.zig").Tensor(f32);
+const max_rank = @import("../core/tensor.zig").max_rank;
+const gemm = @import("../core/gemm.zig");
+const ops = @import("../core/ops.zig");
+const SpinPool = @import("../core/pool.zig").SpinPool;
+const Context = @import("../context.zig").Context;
+
+/// Long-lived trainable parameter tensor paired with its gradient buffer.
+pub const Param = struct {
+    allocator: std.mem.Allocator,
+    data: Mat,
+    grad: Mat,
+
+    pub fn init(ctx: *Context, shape: []const usize) !Param {
+        return alloc(ctx.allocator, shape);
+    }
+
+    pub fn alloc(allocator: std.mem.Allocator, shape: []const usize) !Param {
+        const data = try Mat.alloc(allocator, shape);
+        errdefer data.deinit(allocator);
+        const grad = try Mat.zeros(allocator, shape);
+        return .{ .allocator = allocator, .data = data, .grad = grad };
+    }
+
+    pub fn deinit(self: *Param) void {
+        self.data.deinit(self.allocator);
+        self.grad.deinit(self.allocator);
+    }
+
+    pub fn zeroGrad(self: *Param) void {
+        self.grad.fill(0);
+    }
+};
+
+pub const NodeId = usize;
+
+/// Optional external GEMM dispatch hook (e.g., Vulkan GPU backend).
+pub const GemmHook = struct {
+    ctx: *anyopaque,
+    gemm_fn: *const fn (ctx: *anyopaque, dest: Mat, a: Mat, b: Mat, accumulate: bool) bool,
+};
+
+/// Fluent autograd tensor handle: enables clean PyTorch-style chaining in Zig without `try` pyramids:
+/// ```zig
+/// const loss = tape.input(x).apply(&m.fc1).gelu().apply(&m.fc2).crossEntropy(labels);
+/// try tape.backward(loss); // Checks deferred errors and runs backprop!
+/// ```
+pub const Var = struct {
+    g: *Tape,
+    id: NodeId,
+
+    pub fn value(self: Var) Mat {
+        return self.g.value(self.id);
+    }
+
+    pub fn grad(self: Var) Mat {
+        return self.g.gradOf(self.id);
+    }
+
+    /// Checks deferred tape errors and returns the scalar float value of a 1-element `Var`.
+    pub fn item(self: Var) !f32 {
+        try self.g.check();
+        return self.g.scalar(self.id);
+    }
+
+    pub fn scalar(self: Var) f32 {
+        return self.g.scalar(self.id);
+    }
+
+    pub fn dims(self: Var) []const usize {
+        return self.g.nodes.items[self.id].data.dims();
+    }
+
+    /// Checks deferred tape errors and runs reverse-mode backpropagation from this scalar loss.
+    pub fn backward(self: Var) !void {
+        try self.g.backward(self);
+    }
+
+    /// Applies any layer or user model struct defining `forward(self, Var) Var` or `call(self, Var) Var`.
+    pub fn apply(self: Var, module: anytype) Var {
+        const T = switch (@typeInfo(@TypeOf(module))) {
+            .pointer => |p| p.child,
+            else => @TypeOf(module),
+        };
+        if (@hasDecl(T, "forward")) return module.forward(self);
+        return module.call(self);
+    }
+
+    /// Semantic alias for `apply`.
+    pub fn layer(self: Var, module: anytype) Var {
+        return self.apply(module);
+    }
+
+    pub fn matmul(self: Var, other: Var) Var {
+        return self.g.wrap(self.g.matmul(self.id, other.id));
+    }
+
+    pub fn bmm(self: Var, other: Var) Var {
+        return self.g.wrap(self.g.batchedMatmul(self.id, other.id));
+    }
+
+    pub fn add(self: Var, other: Var) Var {
+        return self.g.wrap(self.g.add(self.id, other.id));
+    }
+
+    pub fn sub(self: Var, other: Var) Var {
+        return self.g.wrap(self.g.sub(self.id, other.id));
+    }
+
+    pub fn mul(self: Var, other: Var) Var {
+        return self.g.wrap(self.g.mul(self.id, other.id));
+    }
+
+    pub fn scale(self: Var, factor: f32) Var {
+        return self.g.wrap(self.g.scale(self.id, factor));
+    }
+
+    pub fn addBias(self: Var, bias: Var) Var {
+        return self.g.wrap(self.g.addBias(self.id, bias.id));
+    }
+
+    pub fn reshape(self: Var, new_shape: []const usize) Var {
+        return self.g.wrap(self.g.reshape(self.id, new_shape));
+    }
+
+    pub fn permute(self: Var, order: []const usize) Var {
+        return self.g.wrap(self.g.permute(self.id, order));
+    }
+
+    pub fn relu(self: Var) Var {
+        return self.g.wrap(self.g.relu(self.id));
+    }
+
+    pub fn leakyRelu(self: Var, alpha: f32) Var {
+        return self.g.wrap(self.g.leakyRelu(self.id, alpha));
+    }
+
+    pub fn gelu(self: Var) Var {
+        return self.g.wrap(self.g.gelu(self.id));
+    }
+
+    pub fn silu(self: Var) Var {
+        return self.g.wrap(self.g.silu(self.id));
+    }
+
+    pub fn sigmoid(self: Var) Var {
+        return self.g.wrap(self.g.sigmoid(self.id));
+    }
+
+    pub fn tanh(self: Var) Var {
+        return self.g.wrap(self.g.tanh(self.id));
+    }
+
+    pub fn softmax(self: Var) Var {
+        return self.g.wrap(self.g.softmax(self.id));
+    }
+
+    pub fn dropout(self: Var, p: f32, training: bool) Var {
+        if (!training or p <= 0.0) return self;
+        const ctx = self.g.ctx orelse {
+            self.g.err = error.MissingContextRng;
+            return self;
+        };
+        return self.g.wrap(self.g.dropout(self.id, p, training, ctx.rng()));
+    }
+
+    pub fn dropoutWithRng(self: Var, p: f32, training: bool, rng: std.Random) Var {
+        return self.g.wrap(self.g.dropout(self.id, p, training, rng));
+    }
+
+    pub fn maxPool2d(self: Var, kernel_size: usize, stride: usize) Var {
+        return self.g.wrap(self.g.maxPool2d(self.id, kernel_size, stride));
+    }
+
+    pub fn avgPool2d(self: Var, kernel_size: usize, stride: usize) Var {
+        return self.g.wrap(self.g.avgPool2d(self.id, kernel_size, stride));
+    }
+
+    pub fn sdpa(self: Var, k: Var, v: Var, causal: bool) Var {
+        return self.g.wrap(self.g.scaledDotProductAttention(self.id, k.id, v.id, causal));
+    }
+
+    pub fn mseLoss(self: Var, target: Mat) Var {
+        return self.g.wrap(self.g.mseLoss(self.id, target));
+    }
+
+    pub fn huberLoss(self: Var, target: Mat, delta: f32) Var {
+        return self.g.wrap(self.g.huberLoss(self.id, target, delta));
+    }
+
+    pub fn bceWithLogits(self: Var, target: Mat) Var {
+        return self.g.wrap(self.g.bceWithLogitsLoss(self.id, target));
+    }
+
+    pub fn crossEntropy(self: Var, labels: []const u8) Var {
+        return self.g.wrap(self.g.crossEntropyLoss(self.id, labels));
+    }
+};
+
+const Op = union(enum) {
+    leaf,
+    matmul: struct { a: NodeId, b: NodeId },
+    bmm: struct { a: NodeId, b: NodeId },
+    add_bias: struct { x: NodeId, bias: NodeId },
+    add: struct { a: NodeId, b: NodeId },
+    sub: struct { a: NodeId, b: NodeId },
+    mul: struct { a: NodeId, b: NodeId },
+    scale: struct { x: NodeId, factor: f32 },
+    reshape: NodeId,
+    permute: struct { x: NodeId, order: [max_rank]usize, rank: usize },
+    relu: NodeId,
+    leaky_relu: struct { x: NodeId, alpha: f32 },
+    gelu: NodeId,
+    silu: NodeId,
+    sigmoid: NodeId,
+    tanh: NodeId,
+    softmax: NodeId,
+    dropout: struct { x: NodeId, mask: []f32, inv_keep: f32 },
+    layer_norm: struct {
+        x: NodeId,
+        gamma: NodeId,
+        beta: NodeId,
+        x_hat: Mat,
+        inv_std: []f32,
+    },
+    rms_norm: struct {
+        x: NodeId,
+        gamma: NodeId,
+        inv_rms: []f32,
+    },
+    batch_norm2d: struct {
+        x: NodeId,
+        gamma: NodeId,
+        beta: NodeId,
+        x_hat: Mat,
+        inv_std: []f32,
+        training: bool,
+    },
+    embedding: struct {
+        table: NodeId,
+        ids: []const u32,
+    },
+    conv2d: struct {
+        x: NodeId,
+        weight: NodeId,
+        bias: ?NodeId,
+        cols: Mat,
+        kh: usize,
+        kw: usize,
+        stride: usize,
+        padding: usize,
+    },
+    conv_transpose2d: struct {
+        x: NodeId,
+        weight: NodeId,
+        bias: ?NodeId,
+        kh: usize,
+        kw: usize,
+        stride: usize,
+        padding: usize,
+    },
+    max_pool2d: struct {
+        x: NodeId,
+        argmax: []usize,
+    },
+    avg_pool2d: struct {
+        x: NodeId,
+        kernel_size: usize,
+        stride: usize,
+    },
+    sdpa: struct {
+        q: NodeId,
+        k: NodeId,
+        v: NodeId,
+        probs: Mat, // [total_heads, seq, seq]
+        scale_val: f32,
+    },
+    mse_loss: struct { pred: NodeId, target: Mat },
+    huber_loss: struct { pred: NodeId, target: Mat, delta: f32 },
+    bce_with_logits: struct { logits: NodeId, target: Mat },
+    cross_entropy: struct { logits: NodeId, labels: []const u8, probs: Mat },
+};
+
+const Node = struct {
+    data: Mat,
+    grad: Mat,
+    has_grad: bool,
+    requires_grad: bool,
+    op: Op,
+};
+
+/// Arena-backed reverse-mode Tensor autograd tape supporting MLPs, CNNs, RNNs, and Batched Transformers.
+/// Call `reset()` between training steps to reclaim all intermediate buffers in O(1).
+pub const Tape = struct {
+    backing: std.mem.Allocator,
+    arena: std.heap.ArenaAllocator,
+    nodes: std.ArrayList(Node) = .empty,
+    pool: ?*SpinPool,
+    ctx: ?*Context = null,
+    gpu_hook: ?GemmHook = null,
+    err: ?anyerror = null,
+
+    pub fn init(ctx: *Context) Tape {
+        var t = Tape{
+            .backing = ctx.allocator,
+            .arena = std.heap.ArenaAllocator.init(ctx.allocator),
+            .pool = ctx.poolPtr(),
+            .ctx = ctx,
+        };
+        if (ctx.active_device == .gpu) {
+            if (ctx.gpuPtr()) |vk| t.gpu_hook = vk.asGemmHook();
+        }
+        return t;
+    }
+
+    pub fn initRaw(backing: std.mem.Allocator, pool: ?*SpinPool) Tape {
+        return .{
+            .backing = backing,
+            .arena = std.heap.ArenaAllocator.init(backing),
+            .pool = pool,
+        };
+    }
+
+    pub fn setGpuHook(self: *Tape, hook: ?GemmHook) void {
+        self.gpu_hook = hook;
+    }
+
+    pub fn deinit(self: *Tape) void {
+        self.nodes.deinit(self.backing);
+        self.arena.deinit();
+    }
+
+    pub fn reset(self: *Tape) void {
+        self.nodes.clearRetainingCapacity();
+        _ = self.arena.reset(.retain_capacity);
+        self.err = null;
+    }
+
+    /// Returns any deferred error captured during fluent `Var` chaining.
+    pub fn check(self: *const Tape) !void {
+        if (self.err) |e| return e;
+    }
+
+    pub fn wrap(self: *Tape, res: anyerror!NodeId) Var {
+        if (self.err != null) return .{ .g = self, .id = 0 };
+        const id = res catch |e| {
+            self.err = e;
+            return .{ .g = self, .id = 0 };
+        };
+        return .{ .g = self, .id = id };
+    }
+
+    /// Fluent input constructor returning `Var`.
+    pub fn input(self: *Tape, data: Mat) Var {
+        return self.wrap(self.inputNode(data));
+    }
+
+    /// Fluent parameter constructor returning `Var`.
+    pub fn param(self: *Tape, p: *Param) Var {
+        return self.wrap(self.paramNode(p));
+    }
+
+    pub fn value(self: *const Tape, id: NodeId) Mat {
+        return self.nodes.items[id].data;
+    }
+
+    pub fn gradOf(self: *const Tape, id: NodeId) Mat {
+        return self.nodes.items[id].grad;
+    }
+
+    pub fn scalar(self: *const Tape, id: NodeId) f32 {
+        return self.nodes.items[id].data.data[0];
+    }
+
+    fn dispatchGemm(self: *Tape, dest: Mat, a: Mat, b: Mat, accumulate: bool) void {
+        if (self.gpu_hook) |hook| {
+            if (hook.gemm_fn(hook.ctx, dest, a, b, accumulate)) return;
+        }
+        if (accumulate) {
+            gemm.gemmAccum(f32, dest, a, b, self.pool);
+        } else {
+            gemm.gemm(f32, dest, a, b, self.pool);
+        }
+    }
+
+    pub fn inputNode(self: *Tape, data: Mat) !NodeId {
+        if (self.err) |e| return e;
+        const id = self.nodes.items.len;
+        try self.nodes.append(self.backing, .{
+            .data = data,
+            .grad = undefined,
+            .has_grad = false,
+            .requires_grad = false,
+            .op = .leaf,
+        });
+        return id;
+    }
+
+    pub fn paramNode(self: *Tape, p: *Param) !NodeId {
+        if (self.err) |e| return e;
+        const id = self.nodes.items.len;
+        try self.nodes.append(self.backing, .{
+            .data = p.data,
+            .grad = p.grad,
+            .has_grad = true,
+            .requires_grad = true,
+            .op = .leaf,
+        });
+        return id;
+    }
+
+    fn allocNode(self: *Tape, shape: []const usize, requires_grad: bool, op: Op) !NodeId {
+        if (self.err) |e| return e;
+        const a = self.arena.allocator();
+        const data = try Mat.alloc(a, shape);
+        const grad = if (requires_grad) try Mat.zeros(a, shape) else undefined;
+        const id = self.nodes.items.len;
+        try self.nodes.append(self.backing, .{
+            .data = data,
+            .grad = grad,
+            .has_grad = requires_grad,
+            .requires_grad = requires_grad,
+            .op = op,
+        });
+        return id;
+    }
+
+    // ------------------------------------------------------------------------
+    // Linear algebra, broadcasting, and structural ops
+    // ------------------------------------------------------------------------
+
+    pub fn matmul(self: *Tape, a_id: NodeId, b_id: NodeId) !NodeId {
+        if (self.err) |e| return e;
+        const a = self.nodes.items[a_id];
+        const b = self.nodes.items[b_id];
+        const req = a.requires_grad or b.requires_grad;
+        const id = try self.allocNode(&.{ a.data.rows(), b.data.cols() }, req, .{ .matmul = .{ .a = a_id, .b = b_id } });
+        self.dispatchGemm(self.nodes.items[id].data, a.data, b.data, false);
+        return id;
+    }
+
+    /// Batched 3D (`[B, M, K] @ [B, K, N]`) or 4D (`[B, H, M, K] @ [B, H, K, N]`) matmul.
+    pub fn batchedMatmul(self: *Tape, a_id: NodeId, b_id: NodeId) !NodeId {
+        if (self.err) |e| return e;
+        const a = self.nodes.items[a_id];
+        const b = self.nodes.items[b_id];
+        std.debug.assert(a.data.rank == b.data.rank and a.data.rank >= 2 and a.data.rank <= 4);
+        if (a.data.rank == 2) return self.matmul(a_id, b_id);
+
+        var out_shape: [4]usize = undefined;
+        const r = a.data.rank;
+        for (0..r - 2) |d| out_shape[d] = @max(a.data.shape[d], b.data.shape[d]);
+        out_shape[r - 2] = a.data.shape[r - 2];
+        out_shape[r - 1] = b.data.shape[r - 1];
+
+        const req = a.requires_grad or b.requires_grad;
+        const id = try self.allocNode(out_shape[0..r], req, .{ .bmm = .{ .a = a_id, .b = b_id } });
+        gemm.batchedGemm(f32, false, self.nodes.items[id].data, a.data, b.data, self.pool);
+        return id;
+    }
+
+    pub fn addBias(self: *Tape, x_id: NodeId, bias_id: NodeId) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const b = self.nodes.items[bias_id];
+        const req = x.requires_grad or b.requires_grad;
+        const id = try self.allocNode(x.data.dims(), req, .{ .add_bias = .{ .x = x_id, .bias = bias_id } });
+        ops.addBias2d(f32, self.nodes.items[id].data, x.data, b.data);
+        return id;
+    }
+
+    /// N-D broadcasted elementwise addition.
+    pub fn add(self: *Tape, a_id: NodeId, b_id: NodeId) !NodeId {
+        if (self.err) |e| return e;
+        const a = self.nodes.items[a_id];
+        const b = self.nodes.items[b_id];
+        const bs = try Mat.broadcastShape(a.data.dims(), b.data.dims());
+        const req = a.requires_grad or b.requires_grad;
+        const id = try self.allocNode(bs.shape[0..bs.rank], req, .{ .add = .{ .a = a_id, .b = b_id } });
+        try ops.broadcastBinary(f32, .add, self.nodes.items[id].data, a.data, b.data);
+        return id;
+    }
+
+    /// N-D broadcasted elementwise subtraction.
+    pub fn sub(self: *Tape, a_id: NodeId, b_id: NodeId) !NodeId {
+        if (self.err) |e| return e;
+        const a = self.nodes.items[a_id];
+        const b = self.nodes.items[b_id];
+        const bs = try Mat.broadcastShape(a.data.dims(), b.data.dims());
+        const req = a.requires_grad or b.requires_grad;
+        const id = try self.allocNode(bs.shape[0..bs.rank], req, .{ .sub = .{ .a = a_id, .b = b_id } });
+        try ops.broadcastBinary(f32, .sub, self.nodes.items[id].data, a.data, b.data);
+        return id;
+    }
+
+    /// N-D broadcasted elementwise multiplication.
+    pub fn mul(self: *Tape, a_id: NodeId, b_id: NodeId) !NodeId {
+        if (self.err) |e| return e;
+        const a = self.nodes.items[a_id];
+        const b = self.nodes.items[b_id];
+        const bs = try Mat.broadcastShape(a.data.dims(), b.data.dims());
+        const req = a.requires_grad or b.requires_grad;
+        const id = try self.allocNode(bs.shape[0..bs.rank], req, .{ .mul = .{ .a = a_id, .b = b_id } });
+        try ops.broadcastBinary(f32, .mul, self.nodes.items[id].data, a.data, b.data);
+        return id;
+    }
+
+    pub fn scale(self: *Tape, x_id: NodeId, factor: f32) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const id = try self.allocNode(x.data.dims(), x.requires_grad, .{ .scale = .{ .x = x_id, .factor = factor } });
+        ops.scaleSlice(f32, self.nodes.items[id].data.data, x.data.data, factor);
+        return id;
+    }
+
+    pub fn reshape(self: *Tape, x_id: NodeId, new_shape: []const usize) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const reshaped = x.data.reshape(new_shape);
+        const grad = if (x.requires_grad) try Mat.zeros(self.arena.allocator(), new_shape) else undefined;
+        const id = self.nodes.items.len;
+        try self.nodes.append(self.backing, .{
+            .data = reshaped,
+            .grad = grad,
+            .has_grad = x.requires_grad,
+            .requires_grad = x.requires_grad,
+            .op = .{ .reshape = x_id },
+        });
+        return id;
+    }
+
+    /// Differentiable axis permutation (materializes a contiguous tensor so downstream ops stay fast).
+    pub fn permute(self: *Tape, x_id: NodeId, order: []const usize) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const view = x.data.permute(order);
+        var ord_arr: [max_rank]usize = .{ 0, 1, 2, 3, 4, 5 };
+        for (order, 0..) |ax, i| ord_arr[i] = ax;
+        const id = try self.allocNode(view.dims(), x.requires_grad, .{
+            .permute = .{ .x = x_id, .order = ord_arr, .rank = order.len },
+        });
+        self.nodes.items[id].data.copyFrom(view);
+        return id;
+    }
+
+    // ------------------------------------------------------------------------
+    // Activations & Regularization
+    // ------------------------------------------------------------------------
+
+    pub fn relu(self: *Tape, x_id: NodeId) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const id = try self.allocNode(x.data.dims(), x.requires_grad, .{ .relu = x_id });
+        for (x.data.data, self.nodes.items[id].data.data) |v, *o| o.* = @max(0.0, v);
+        return id;
+    }
+
+    pub fn leakyRelu(self: *Tape, x_id: NodeId, alpha: f32) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const id = try self.allocNode(x.data.dims(), x.requires_grad, .{ .leaky_relu = .{ .x = x_id, .alpha = alpha } });
+        for (x.data.data, self.nodes.items[id].data.data) |v, *o| o.* = if (v > 0.0) v else alpha * v;
+        return id;
+    }
+
+    pub fn gelu(self: *Tape, x_id: NodeId) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const id = try self.allocNode(x.data.dims(), x.requires_grad, .{ .gelu = x_id });
+        const k: f32 = @sqrt(2.0 / std.math.pi);
+        for (x.data.data, self.nodes.items[id].data.data) |v, *o| {
+            o.* = 0.5 * v * (1.0 + std.math.tanh(k * (v + 0.044715 * v * v * v)));
+        }
+        return id;
+    }
+
+    pub fn silu(self: *Tape, x_id: NodeId) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const id = try self.allocNode(x.data.dims(), x.requires_grad, .{ .silu = x_id });
+        for (x.data.data, self.nodes.items[id].data.data) |v, *o| {
+            o.* = v / (1.0 + @exp(-v));
+        }
+        return id;
+    }
+
+    pub fn sigmoid(self: *Tape, x_id: NodeId) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const id = try self.allocNode(x.data.dims(), x.requires_grad, .{ .sigmoid = x_id });
+        for (x.data.data, self.nodes.items[id].data.data) |v, *o| o.* = 1.0 / (1.0 + @exp(-v));
+        return id;
+    }
+
+    pub fn tanh(self: *Tape, x_id: NodeId) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const id = try self.allocNode(x.data.dims(), x.requires_grad, .{ .tanh = x_id });
+        for (x.data.data, self.nodes.items[id].data.data) |v, *o| o.* = std.math.tanh(v);
+        return id;
+    }
+
+    pub fn softmax(self: *Tape, x_id: NodeId) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        std.debug.assert(x.data.rank == 2 and x.data.isContiguous());
+        const id = try self.allocNode(x.data.dims(), x.requires_grad, .{ .softmax = x_id });
+        const out = self.nodes.items[id].data;
+        for (0..x.data.rows()) |i| ops.softmaxRow(f32, out.rowSlice(i), x.data.rowSlice(i));
+        return id;
+    }
+
+    pub fn dropout(self: *Tape, x_id: NodeId, p: f32, training: bool, rng: std.Random) !NodeId {
+        if (self.err) |e| return e;
+        if (!training or p <= 0.0) return x_id;
+        std.debug.assert(p < 1.0);
+        const x = self.nodes.items[x_id];
+        const mask = try self.arena.allocator().alloc(f32, x.data.numel());
+        const inv_keep = 1.0 / (1.0 - p);
+        const id = try self.allocNode(x.data.dims(), x.requires_grad, .{ .dropout = .{ .x = x_id, .mask = mask, .inv_keep = inv_keep } });
+        for (x.data.data, mask, self.nodes.items[id].data.data) |v, *m, *o| {
+            const keep: f32 = if (rng.float(f32) >= p) 1.0 else 0.0;
+            m.* = keep;
+            o.* = v * keep * inv_keep;
+        }
+        return id;
+    }
+
+    // ------------------------------------------------------------------------
+    // Normalization & Embeddings
+    // ------------------------------------------------------------------------
+
+    pub fn layerNorm(self: *Tape, x_id: NodeId, gamma_id: NodeId, beta_id: NodeId, eps: f32) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const g = self.nodes.items[gamma_id];
+        const b = self.nodes.items[beta_id];
+        std.debug.assert(x.data.rank == 2 and g.data.rank == 1 and b.data.rank == 1);
+        const n = x.data.rows();
+        const d = x.data.cols();
+
+        const a = self.arena.allocator();
+        const x_hat = try Mat.alloc(a, &.{ n, d });
+        const inv_std = try a.alloc(f32, n);
+
+        const req = x.requires_grad or g.requires_grad or b.requires_grad;
+        const id = try self.allocNode(&.{ n, d }, req, .{
+            .layer_norm = .{ .x = x_id, .gamma = gamma_id, .beta = beta_id, .x_hat = x_hat, .inv_std = inv_std },
+        });
+        const out = self.nodes.items[id].data;
+        const df: f32 = @floatFromInt(d);
+
+        for (0..n) |i| {
+            const row = x.data.rowSlice(i);
+            const mean_v = ops.sumSlice(f32, row) / df;
+            var var_sum: f32 = 0;
+            for (row) |v| {
+                const diff = v - mean_v;
+                var_sum += diff * diff;
+            }
+            const istd = 1.0 / @sqrt(var_sum / df + eps);
+            inv_std[i] = istd;
+            const xh_row = x_hat.rowSlice(i);
+            const o_row = out.rowSlice(i);
+            for (0..d) |j| {
+                const xh = (row[j] - mean_v) * istd;
+                xh_row[j] = xh;
+                o_row[j] = xh * g.data.data[j] + b.data.data[j];
+            }
+        }
+        return id;
+    }
+
+    pub fn rmsNorm(self: *Tape, x_id: NodeId, gamma_id: NodeId, eps: f32) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const g = self.nodes.items[gamma_id];
+        std.debug.assert(x.data.rank == 2 and g.data.rank == 1 and g.data.shape[0] == x.data.cols());
+
+        const n = x.data.rows();
+        const d = x.data.cols();
+        const inv_rms = try self.arena.allocator().alloc(f32, n);
+        const req = x.requires_grad or g.requires_grad;
+        const id = try self.allocNode(&.{ n, d }, req, .{
+            .rms_norm = .{ .x = x_id, .gamma = gamma_id, .inv_rms = inv_rms },
+        });
+        const out = self.nodes.items[id].data;
+        const df: f32 = @floatFromInt(d);
+
+        for (0..n) |i| {
+            const row = x.data.rowSlice(i);
+            const irms = 1.0 / @sqrt(ops.dot(f32, row, row) / df + eps);
+            inv_rms[i] = irms;
+            const o_row = out.rowSlice(i);
+            for (0..d) |j| o_row[j] = row[j] * irms * g.data.data[j];
+        }
+        return id;
+    }
+
+    /// 2D Batch Normalization over `[N, C, H, W]` with running statistics update during training.
+    pub fn batchNorm2d(
+        self: *Tape,
+        x_id: NodeId,
+        gamma_id: NodeId,
+        beta_id: NodeId,
+        running_mean: []f32,
+        running_var: []f32,
+        eps: f32,
+        momentum: f32,
+        training: bool,
+    ) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const g = self.nodes.items[gamma_id];
+        const b = self.nodes.items[beta_id];
+        std.debug.assert(x.data.rank == 4);
+        const n = x.data.shape[0];
+        const c = x.data.shape[1];
+        const h = x.data.shape[2];
+        const w = x.data.shape[3];
+        const m_f: f32 = @floatFromInt(n * h * w);
+
+        const a = self.arena.allocator();
+        const x_hat = try Mat.alloc(a, &.{ n, c, h, w });
+        const inv_std = try a.alloc(f32, c);
+
+        const req = x.requires_grad or g.requires_grad or b.requires_grad;
+        const id = try self.allocNode(&.{ n, c, h, w }, req, .{
+            .batch_norm2d = .{ .x = x_id, .gamma = gamma_id, .beta = beta_id, .x_hat = x_hat, .inv_std = inv_std, .training = training },
+        });
+        const out = self.nodes.items[id].data;
+
+        for (0..c) |ci| {
+            var mean_c: f32 = running_mean[ci];
+            var var_c: f32 = running_var[ci];
+            if (training) {
+                var sum: f32 = 0;
+                for (0..n) |ni| for (0..h) |hi| for (0..w) |wi| {
+                    sum += x.data.get4(ni, ci, hi, wi);
+                };
+                mean_c = sum / m_f;
+                var vs: f32 = 0;
+                for (0..n) |ni| for (0..h) |hi| for (0..w) |wi| {
+                    const diff = x.data.get4(ni, ci, hi, wi) - mean_c;
+                    vs += diff * diff;
+                };
+                var_c = vs / m_f;
+                running_mean[ci] = (1.0 - momentum) * running_mean[ci] + momentum * mean_c;
+                running_var[ci] = (1.0 - momentum) * running_var[ci] + momentum * var_c;
+            }
+            const istd = 1.0 / @sqrt(var_c + eps);
+            inv_std[ci] = istd;
+            const gc = g.data.data[ci];
+            const bc = b.data.data[ci];
+            for (0..n) |ni| for (0..h) |hi| for (0..w) |wi| {
+                const xh = (x.data.get4(ni, ci, hi, wi) - mean_c) * istd;
+                x_hat.at4(ni, ci, hi, wi).* = xh;
+                out.at4(ni, ci, hi, wi).* = xh * gc + bc;
+            };
+        }
+        return id;
+    }
+
+    pub fn embedding(self: *Tape, table_id: NodeId, ids: []const u32) !NodeId {
+        if (self.err) |e| return e;
+        const table = self.nodes.items[table_id];
+        std.debug.assert(table.data.rank == 2 and table.data.isContiguous());
+        const d = table.data.cols();
+        const id = try self.allocNode(&.{ ids.len, d }, table.requires_grad, .{
+            .embedding = .{ .table = table_id, .ids = ids },
+        });
+        const out = self.nodes.items[id].data;
+        for (ids, 0..) |tok, i| @memcpy(out.rowSlice(i), table.data.rowSlice(tok));
+        return id;
+    }
+
+    // ------------------------------------------------------------------------
+    // CNNs: Conv2d, ConvTranspose2d, MaxPool2d, AvgPool2d
+    // ------------------------------------------------------------------------
+
+    pub fn conv2d(self: *Tape, x_id: NodeId, weight_id: NodeId, bias_id: ?NodeId, stride: usize, padding: usize) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const w = self.nodes.items[weight_id];
+        std.debug.assert(x.data.rank == 4 and w.data.rank == 4);
+        const n = x.data.shape[0];
+        const c_in = x.data.shape[1];
+        const h = x.data.shape[2];
+        const w_in = x.data.shape[3];
+        const c_out = w.data.shape[0];
+        const kh = w.data.shape[2];
+        const kw = w.data.shape[3];
+
+        const out_h = (h + 2 * padding - kh) / stride + 1;
+        const out_w = (w_in + 2 * padding - kw) / stride + 1;
+        const col_k = c_in * kh * kw;
+        const spatial = out_h * out_w;
+
+        const cols = try Mat.zeros(self.arena.allocator(), &.{ n * spatial, col_k });
+        for (0..n) |ni| {
+            for (0..out_h) |oh| {
+                for (0..out_w) |ow| {
+                    const row = cols.rowSlice(ni * spatial + oh * out_w + ow);
+                    var col_i: usize = 0;
+                    for (0..c_in) |ci| {
+                        for (0..kh) |fh| {
+                            const ih_s: isize = @as(isize, @intCast(oh * stride + fh)) - @as(isize, @intCast(padding));
+                            for (0..kw) |fw| {
+                                const iw_s: isize = @as(isize, @intCast(ow * stride + fw)) - @as(isize, @intCast(padding));
+                                if (ih_s >= 0 and ih_s < @as(isize, @intCast(h)) and iw_s >= 0 and iw_s < @as(isize, @intCast(w_in))) {
+                                    row[col_i] = x.data.get4(ni, ci, @intCast(ih_s), @intCast(iw_s));
+                                }
+                                col_i += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        const gemm_out = try Mat.alloc(self.arena.allocator(), &.{ n * spatial, c_out });
+        const w_2d = w.data.reshape(&.{ c_out, col_k });
+        self.dispatchGemm(gemm_out, cols, w_2d.transpose2d(), false);
+
+        const req = x.requires_grad or w.requires_grad or (if (bias_id) |bid| self.nodes.items[bid].requires_grad else false);
+        const id = try self.allocNode(&.{ n, c_out, out_h, out_w }, req, .{
+            .conv2d = .{ .x = x_id, .weight = weight_id, .bias = bias_id, .cols = cols, .kh = kh, .kw = kw, .stride = stride, .padding = padding },
+        });
+        const out = self.nodes.items[id].data;
+        const b_data = if (bias_id) |bid| self.nodes.items[bid].data.data else null;
+
+        for (0..n) |ni| for (0..out_h) |oh| for (0..out_w) |ow| {
+            const src = gemm_out.rowSlice(ni * spatial + oh * out_w + ow);
+            for (0..c_out) |co| {
+                out.at4(ni, co, oh, ow).* = src[co] + (if (b_data) |bd| bd[co] else 0.0);
+            }
+        };
+        return id;
+    }
+
+    /// 2D Transposed Convolution (upsampling / decoder):
+    /// `x: [N, C_in, H, W]`, `weight: [C_in, C_out, kH, kW]`, optional `bias: [C_out]`.
+    pub fn convTranspose2d(self: *Tape, x_id: NodeId, weight_id: NodeId, bias_id: ?NodeId, stride: usize, padding: usize) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        const w = self.nodes.items[weight_id];
+        std.debug.assert(x.data.rank == 4 and w.data.rank == 4);
+        const n = x.data.shape[0];
+        const c_in = x.data.shape[1];
+        const h = x.data.shape[2];
+        const w_in = x.data.shape[3];
+        std.debug.assert(w.data.shape[0] == c_in);
+        const c_out = w.data.shape[1];
+        const kh = w.data.shape[2];
+        const kw = w.data.shape[3];
+
+        const out_h = (h - 1) * stride + kh - 2 * padding;
+        const out_w = (w_in - 1) * stride + kw - 2 * padding;
+
+        const req = x.requires_grad or w.requires_grad or (if (bias_id) |bid| self.nodes.items[bid].requires_grad else false);
+        const id = try self.allocNode(&.{ n, c_out, out_h, out_w }, req, .{
+            .conv_transpose2d = .{ .x = x_id, .weight = weight_id, .bias = bias_id, .kh = kh, .kw = kw, .stride = stride, .padding = padding },
+        });
+        const out = self.nodes.items[id].data;
+        out.fill(0);
+
+        if (bias_id) |bid| {
+            const bd = self.nodes.items[bid].data.data;
+            for (0..n) |ni| for (0..c_out) |co| for (0..out_h) |oh| for (0..out_w) |ow| {
+                out.at4(ni, co, oh, ow).* = bd[co];
+            };
+        }
+
+        for (0..n) |ni| for (0..c_in) |ci| for (0..h) |ih| for (0..w_in) |iw| {
+            const xv = x.data.get4(ni, ci, ih, iw);
+            for (0..c_out) |co| for (0..kh) |fh| {
+                const oh_s: isize = @as(isize, @intCast(ih * stride + fh)) - @as(isize, @intCast(padding));
+                if (oh_s < 0 or oh_s >= @as(isize, @intCast(out_h))) continue;
+                for (0..kw) |fw| {
+                    const ow_s: isize = @as(isize, @intCast(iw * stride + fw)) - @as(isize, @intCast(padding));
+                    if (ow_s < 0 or ow_s >= @as(isize, @intCast(out_w))) continue;
+                    out.at4(ni, co, @intCast(oh_s), @intCast(ow_s)).* += xv * w.data.get4(ci, co, fh, fw);
+                }
+            };
+        };
+        return id;
+    }
+
+    pub fn maxPool2d(self: *Tape, x_id: NodeId, kernel_size: usize, stride: usize) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        std.debug.assert(x.data.rank == 4);
+        const n = x.data.shape[0];
+        const c = x.data.shape[1];
+        const h = x.data.shape[2];
+        const w = x.data.shape[3];
+        const out_h = (h - kernel_size) / stride + 1;
+        const out_w = (w - kernel_size) / stride + 1;
+
+        const argmax = try self.arena.allocator().alloc(usize, n * c * out_h * out_w);
+        const id = try self.allocNode(&.{ n, c, out_h, out_w }, x.requires_grad, .{
+            .max_pool2d = .{ .x = x_id, .argmax = argmax },
+        });
+        const out = self.nodes.items[id].data;
+
+        var out_flat: usize = 0;
+        for (0..n) |ni| for (0..c) |ci| for (0..out_h) |oh| for (0..out_w) |ow| {
+            var best_v: f32 = -std.math.inf(f32);
+            var best_idx: usize = 0;
+            for (0..kernel_size) |kh| for (0..kernel_size) |kw| {
+                const flat_in = ((ni * c + ci) * h + (oh * stride + kh)) * w + (ow * stride + kw);
+                const v = x.data.data[flat_in];
+                if (v > best_v) {
+                    best_v = v;
+                    best_idx = flat_in;
+                }
+            };
+            out.data[out_flat] = best_v;
+            argmax[out_flat] = best_idx;
+            out_flat += 1;
+        };
+        return id;
+    }
+
+    pub fn avgPool2d(self: *Tape, x_id: NodeId, kernel_size: usize, stride: usize) !NodeId {
+        if (self.err) |e| return e;
+        const x = self.nodes.items[x_id];
+        std.debug.assert(x.data.rank == 4);
+        const n = x.data.shape[0];
+        const c = x.data.shape[1];
+        const h = x.data.shape[2];
+        const w = x.data.shape[3];
+        const out_h = (h - kernel_size) / stride + 1;
+        const out_w = (w - kernel_size) / stride + 1;
+        const inv_area: f32 = 1.0 / @as(f32, @floatFromInt(kernel_size * kernel_size));
+
+        const id = try self.allocNode(&.{ n, c, out_h, out_w }, x.requires_grad, .{
+            .avg_pool2d = .{ .x = x_id, .kernel_size = kernel_size, .stride = stride },
+        });
+        const out = self.nodes.items[id].data;
+
+        for (0..n) |ni| for (0..c) |ci| for (0..out_h) |oh| for (0..out_w) |ow| {
+            var sum: f32 = 0;
+            for (0..kernel_size) |kh| for (0..kernel_size) |kw| {
+                sum += x.data.get4(ni, ci, oh * stride + kh, ow * stride + kw);
+            };
+            out.at4(ni, ci, oh, ow).* = sum * inv_area;
+        };
+        return id;
+    }
+
+    // ------------------------------------------------------------------------
+    // Transformers: Batched 3D `[H, T, D]` or 4D `[B, H, T, D]` Scaled Dot-Product Attention
+    // ------------------------------------------------------------------------
+
+    pub fn scaledDotProductAttention(self: *Tape, q_id: NodeId, k_id: NodeId, v_id: NodeId, causal: bool) !NodeId {
+        if (self.err) |e| return e;
+        const q = self.nodes.items[q_id];
+        const k = self.nodes.items[k_id];
+        const v = self.nodes.items[v_id];
+        std.debug.assert((q.data.rank == 3 or q.data.rank == 4) and q.data.sameShape(k.data) and q.data.sameShape(v.data));
+
+        const r = q.data.rank;
+        const total_heads: usize = if (r == 3) q.data.shape[0] else q.data.shape[0] * q.data.shape[1];
+        const seq = q.data.shape[r - 2];
+        const dk = q.data.shape[r - 1];
+
+        const a = self.arena.allocator();
+        const probs = try Mat.alloc(a, &.{ total_heads, seq, seq });
+        const scale_val: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
+
+        const req = q.requires_grad or k.requires_grad or v.requires_grad;
+        const id = try self.allocNode(q.data.dims(), req, .{
+            .sdpa = .{ .q = q_id, .k = k_id, .v = v_id, .probs = probs, .scale_val = scale_val },
+        });
+        const out = self.nodes.items[id].data;
+
+        for (0..total_heads) |h| {
+            const q_h = Mat.fromSlice(&.{ seq, dk }, q.data.data[h * seq * dk .. (h + 1) * seq * dk]);
+            const k_h = Mat.fromSlice(&.{ seq, dk }, k.data.data[h * seq * dk .. (h + 1) * seq * dk]);
+            const v_h = Mat.fromSlice(&.{ seq, dk }, v.data.data[h * seq * dk .. (h + 1) * seq * dk]);
+            const p_h = Mat.fromSlice(&.{ seq, seq }, probs.data[h * seq * seq .. (h + 1) * seq * seq]);
+            const o_h = Mat.fromSlice(&.{ seq, dk }, out.data[h * seq * dk .. (h + 1) * seq * dk]);
+
+            self.dispatchGemm(p_h, q_h, k_h.transpose2d(), false);
+            for (0..seq) |i| {
+                const row = p_h.rowSlice(i);
+                for (0..seq) |j| row[j] = if (causal and j > i) -1e9 else row[j] * scale_val;
+                ops.softmaxRow(f32, row, row);
+            }
+            self.dispatchGemm(o_h, p_h, v_h, false);
+        }
+        return id;
+    }
+
+    // ------------------------------------------------------------------------
+    // Losses
+    // ------------------------------------------------------------------------
+
+    pub fn mseLoss(self: *Tape, pred_id: NodeId, target: Mat) !NodeId {
+        if (self.err) |e| return e;
+        const pred = self.nodes.items[pred_id];
+        std.debug.assert(pred.data.numel() == target.numel());
+        const id = try self.allocNode(&.{1}, pred.requires_grad, .{ .mse_loss = .{ .pred = pred_id, .target = target } });
+        self.nodes.items[id].data.data[0] = ops.sqDist(f32, pred.data.data, target.data) / @as(f32, @floatFromInt(pred.data.numel()));
+        return id;
+    }
+
+    pub fn huberLoss(self: *Tape, pred_id: NodeId, target: Mat, delta: f32) !NodeId {
+        if (self.err) |e| return e;
+        const pred = self.nodes.items[pred_id];
+        std.debug.assert(pred.data.numel() == target.numel());
+        const id = try self.allocNode(&.{1}, pred.requires_grad, .{ .huber_loss = .{ .pred = pred_id, .target = target, .delta = delta } });
+        var total: f32 = 0;
+        for (pred.data.data, target.data) |pv, tv| {
+            const diff = @abs(pv - tv);
+            total += if (diff <= delta) 0.5 * diff * diff else delta * (diff - 0.5 * delta);
+        }
+        self.nodes.items[id].data.data[0] = total / @as(f32, @floatFromInt(pred.data.numel()));
+        return id;
+    }
+
+    pub fn bceWithLogitsLoss(self: *Tape, logits_id: NodeId, target: Mat) !NodeId {
+        if (self.err) |e| return e;
+        const logits = self.nodes.items[logits_id];
+        std.debug.assert(logits.data.numel() == target.numel());
+        const id = try self.allocNode(&.{1}, logits.requires_grad, .{ .bce_with_logits = .{ .logits = logits_id, .target = target } });
+        var total: f32 = 0;
+        for (logits.data.data, target.data) |z, y| total += @max(z, 0.0) - z * y + @log(1.0 + @exp(-@abs(z)));
+        self.nodes.items[id].data.data[0] = total / @as(f32, @floatFromInt(logits.data.numel()));
+        return id;
+    }
+
+    pub fn crossEntropyLoss(self: *Tape, logits_id: NodeId, labels: []const u8) !NodeId {
+        if (self.err) |e| return e;
+        const logits = self.nodes.items[logits_id];
+        std.debug.assert(logits.data.rank == 2 and logits.data.rows() == labels.len);
+        const batch = logits.data.rows();
+        const classes = logits.data.cols();
+        const probs = try Mat.alloc(self.arena.allocator(), &.{ batch, classes });
+
+        var total_loss: f32 = 0;
+        for (0..batch) |i| {
+            ops.softmaxRow(f32, probs.rowSlice(i), logits.data.rowSlice(i));
+            total_loss += -@log(@max(probs.rowSlice(i)[labels[i]], 1e-7));
+        }
+
+        const id = try self.allocNode(&.{1}, logits.requires_grad, .{
+            .cross_entropy = .{ .logits = logits_id, .labels = labels, .probs = probs },
+        });
+        self.nodes.items[id].data.data[0] = total_loss / @as(f32, @floatFromInt(batch));
+        return id;
+    }
+
+    // ------------------------------------------------------------------------
+    // Un-broadcasting gradient helper & Reverse-Mode Backpropagation
+    // ------------------------------------------------------------------------
+
+    fn accumBroadcastGrad(dst_grad: Mat, src_grad: Mat, scale_sign: f32) void {
+        if (dst_grad.sameShape(src_grad) and dst_grad.isContiguous() and src_grad.isContiguous()) {
+            ops.axpy(f32, scale_sign, src_grad.data, dst_grad.data);
+            return;
+        }
+        const bc = dst_grad.broadcastTo(src_grad.dims()) catch unreachable;
+        var coords = [_]usize{ 0, 0, 0, 0, 0, 0 };
+        const c = coords[0..src_grad.rank];
+        for (0..src_grad.numel()) |_| {
+            dst_grad.data[bc.offsetOf(c)] += scale_sign * src_grad.data[src_grad.offsetOf(c)];
+            Mat.advanceCoords(src_grad.dims(), c);
+        }
+    }
+
+    fn accumBroadcastMulGrad(dst_grad: Mat, out_grad: Mat, other_data: Mat) void {
+        if (dst_grad.sameShape(out_grad) and other_data.sameShape(out_grad) and dst_grad.isContiguous()) {
+            for (dst_grad.data, out_grad.data, other_data.data) |*dg, og, ov| dg.* += og * ov;
+            return;
+        }
+        const dst_bc = dst_grad.broadcastTo(out_grad.dims()) catch unreachable;
+        const oth_bc = other_data.broadcastTo(out_grad.dims()) catch unreachable;
+        var coords = [_]usize{ 0, 0, 0, 0, 0, 0 };
+        const c = coords[0..out_grad.rank];
+        for (0..out_grad.numel()) |_| {
+            dst_grad.data[dst_bc.offsetOf(c)] += out_grad.data[out_grad.offsetOf(c)] * other_data.data[oth_bc.offsetOf(c)];
+            Mat.advanceCoords(out_grad.dims(), c);
+        }
+    }
+
+    /// Checks deferred tape errors and runs reverse-mode backpropagation from scalar `loss`.
+    pub fn backward(self: *Tape, loss: Var) !void {
+        try self.check();
+        self.backwardNode(loss.id);
+    }
+
+    pub fn backwardNode(self: *Tape, loss_id: NodeId) void {
+        const nodes = self.nodes.items;
+        std.debug.assert(nodes[loss_id].requires_grad and nodes[loss_id].data.numel() == 1);
+        nodes[loss_id].grad.data[0] = 1.0;
+
+        var idx: usize = loss_id + 1;
+        while (idx > 0) {
+            idx -= 1;
+            const node = nodes[idx];
+            if (!node.requires_grad) continue;
+
+            switch (node.op) {
+                .leaf => {},
+                .matmul => |op| {
+                    const a = nodes[op.a];
+                    const b = nodes[op.b];
+                    if (a.requires_grad) self.dispatchGemm(a.grad, node.grad, b.data.transpose2d(), true);
+                    if (b.requires_grad) self.dispatchGemm(b.grad, a.data.transpose2d(), node.grad, true);
+                },
+                .bmm => |op| {
+                    const a = nodes[op.a];
+                    const b = nodes[op.b];
+                    const r = node.data.rank;
+                    var swap_last: [4]usize = .{ 0, 1, 2, 3 };
+                    swap_last[r - 2] = r - 1;
+                    swap_last[r - 1] = r - 2;
+                    if (a.requires_grad) gemm.batchedGemm(f32, true, a.grad, node.grad, b.data.permute(swap_last[0..r]), self.pool);
+                    if (b.requires_grad) gemm.batchedGemm(f32, true, b.grad, a.data.permute(swap_last[0..r]), node.grad, self.pool);
+                },
+                .add_bias => |op| {
+                    const x = nodes[op.x];
+                    const b = nodes[op.bias];
+                    if (x.requires_grad) ops.axpy(f32, 1.0, node.grad.data, x.grad.data);
+                    if (b.requires_grad) {
+                        for (0..node.grad.rows()) |i| ops.axpy(f32, 1.0, node.grad.rowSlice(i), b.grad.data);
+                    }
+                },
+                .add => |op| {
+                    if (nodes[op.a].requires_grad) accumBroadcastGrad(nodes[op.a].grad, node.grad, 1.0);
+                    if (nodes[op.b].requires_grad) accumBroadcastGrad(nodes[op.b].grad, node.grad, 1.0);
+                },
+                .sub => |op| {
+                    if (nodes[op.a].requires_grad) accumBroadcastGrad(nodes[op.a].grad, node.grad, 1.0);
+                    if (nodes[op.b].requires_grad) accumBroadcastGrad(nodes[op.b].grad, node.grad, -1.0);
+                },
+                .mul => |op| {
+                    const a = nodes[op.a];
+                    const b = nodes[op.b];
+                    if (a.requires_grad) accumBroadcastMulGrad(a.grad, node.grad, b.data);
+                    if (b.requires_grad) accumBroadcastMulGrad(b.grad, node.grad, a.data);
+                },
+                .scale => |op| {
+                    if (nodes[op.x].requires_grad) ops.axpy(f32, op.factor, node.grad.data, nodes[op.x].grad.data);
+                },
+                .reshape => |x_id| {
+                    if (nodes[x_id].requires_grad) ops.axpy(f32, 1.0, node.grad.data, nodes[x_id].grad.data);
+                },
+                .permute => |op| {
+                    const x = nodes[op.x];
+                    if (x.requires_grad) {
+                        var inv: [max_rank]usize = .{ 0, 1, 2, 3, 4, 5 };
+                        for (0..op.rank) |i| inv[op.order[i]] = i;
+                        const view = node.grad.permute(inv[0..op.rank]);
+                        var coords = [_]usize{ 0, 0, 0, 0, 0, 0 };
+                        const c = coords[0..op.rank];
+                        for (0..x.grad.numel()) |_| {
+                            x.grad.data[x.grad.offsetOf(c)] += view.data[view.offsetOf(c)];
+                            Mat.advanceCoords(x.grad.dims(), c);
+                        }
+                    }
+                },
+                .relu => |x_id| {
+                    const x = nodes[x_id];
+                    if (x.requires_grad) {
+                        for (x.grad.data, node.grad.data, node.data.data) |*gx, go, y| {
+                            if (y > 0.0) gx.* += go;
+                        }
+                    }
+                },
+                .leaky_relu => |op| {
+                    const x = nodes[op.x];
+                    if (x.requires_grad) {
+                        for (x.grad.data, node.grad.data, x.data.data) |*gx, go, xv| {
+                            gx.* += if (xv > 0.0) go else op.alpha * go;
+                        }
+                    }
+                },
+                .gelu => |x_id| {
+                    const x = nodes[x_id];
+                    if (x.requires_grad) {
+                        const k: f32 = @sqrt(2.0 / std.math.pi);
+                        for (x.grad.data, node.grad.data, x.data.data) |*gx, go, xv| {
+                            const x2 = xv * xv;
+                            const t = std.math.tanh(k * (xv + 0.044715 * x2 * xv));
+                            const deriv = 0.5 * (1.0 + t) + 0.5 * xv * (1.0 - t * t) * k * (1.0 + 3.0 * 0.044715 * x2);
+                            gx.* += go * deriv;
+                        }
+                    }
+                },
+                .silu => |x_id| {
+                    const x = nodes[x_id];
+                    if (x.requires_grad) {
+                        for (x.grad.data, node.grad.data, x.data.data) |*gx, go, xv| {
+                            const s = 1.0 / (1.0 + @exp(-xv));
+                            gx.* += go * s * (1.0 + xv * (1.0 - s));
+                        }
+                    }
+                },
+                .sigmoid => |x_id| {
+                    const x = nodes[x_id];
+                    if (x.requires_grad) {
+                        for (x.grad.data, node.grad.data, node.data.data) |*gx, go, y| gx.* += go * y * (1.0 - y);
+                    }
+                },
+                .tanh => |x_id| {
+                    const x = nodes[x_id];
+                    if (x.requires_grad) {
+                        for (x.grad.data, node.grad.data, node.data.data) |*gx, go, y| gx.* += go * (1.0 - y * y);
+                    }
+                },
+                .softmax => |x_id| {
+                    const x = nodes[x_id];
+                    if (x.requires_grad) {
+                        for (0..node.data.rows()) |i| {
+                            const y_row = node.data.rowSlice(i);
+                            const dy_row = node.grad.rowSlice(i);
+                            const dx_row = x.grad.rowSlice(i);
+                            const d = ops.dot(f32, y_row, dy_row);
+                            for (0..y_row.len) |j| dx_row[j] += y_row[j] * (dy_row[j] - d);
+                        }
+                    }
+                },
+                .dropout => |op| {
+                    const x = nodes[op.x];
+                    if (x.requires_grad) {
+                        for (x.grad.data, node.grad.data, op.mask) |*gx, go, m| gx.* += go * m * op.inv_keep;
+                    }
+                },
+                .layer_norm => |op| {
+                    const x = nodes[op.x];
+                    const g = nodes[op.gamma];
+                    const b = nodes[op.beta];
+                    const n = x.data.rows();
+                    const d = x.data.cols();
+                    const df: f32 = @floatFromInt(d);
+                    for (0..n) |i| {
+                        const dy = node.grad.rowSlice(i);
+                        const xh = op.x_hat.rowSlice(i);
+                        const istd = op.inv_std[i];
+                        if (g.requires_grad) for (0..d) |j| {
+                            g.grad.data[j] += dy[j] * xh[j];
+                        };
+                        if (b.requires_grad) for (0..d) |j| {
+                            b.grad.data[j] += dy[j];
+                        };
+                        if (x.requires_grad) {
+                            var s1: f32 = 0;
+                            var s2: f32 = 0;
+                            for (0..d) |j| {
+                                const dyg = dy[j] * g.data.data[j];
+                                s1 += dyg;
+                                s2 += dyg * xh[j];
+                            }
+                            const dx = x.grad.rowSlice(i);
+                            for (0..d) |j| dx[j] += (istd / df) * (df * dy[j] * g.data.data[j] - s1 - xh[j] * s2);
+                        }
+                    }
+                },
+                .rms_norm => |op| {
+                    const x = nodes[op.x];
+                    const g = nodes[op.gamma];
+                    const n = x.data.rows();
+                    const d = x.data.cols();
+                    const df: f32 = @floatFromInt(d);
+                    for (0..n) |i| {
+                        const dy = node.grad.rowSlice(i);
+                        const xr = x.data.rowSlice(i);
+                        const irms = op.inv_rms[i];
+                        if (g.requires_grad) for (0..d) |j| {
+                            g.grad.data[j] += dy[j] * xr[j] * irms;
+                        };
+                        if (x.requires_grad) {
+                            var dv: f32 = 0;
+                            for (0..d) |j| dv += dy[j] * g.data.data[j] * xr[j];
+                            const coeff = (irms * irms * irms) * dv / df;
+                            const dx = x.grad.rowSlice(i);
+                            for (0..d) |j| dx[j] += dy[j] * g.data.data[j] * irms - xr[j] * coeff;
+                        }
+                    }
+                },
+                .batch_norm2d => |op| {
+                    const x = nodes[op.x];
+                    const g = nodes[op.gamma];
+                    const b = nodes[op.beta];
+                    const n = x.data.shape[0];
+                    const c = x.data.shape[1];
+                    const h = x.data.shape[2];
+                    const w = x.data.shape[3];
+                    const m_f: f32 = @floatFromInt(n * h * w);
+
+                    for (0..c) |ci| {
+                        var sum_dy: f32 = 0;
+                        var sum_dy_xh: f32 = 0;
+                        for (0..n) |ni| for (0..h) |hi| for (0..w) |wi| {
+                            const dy = node.grad.get4(ni, ci, hi, wi);
+                            sum_dy += dy;
+                            sum_dy_xh += dy * op.x_hat.get4(ni, ci, hi, wi);
+                        };
+                        if (g.requires_grad) g.grad.data[ci] += sum_dy_xh;
+                        if (b.requires_grad) b.grad.data[ci] += sum_dy;
+
+                        if (x.requires_grad) {
+                            const gc = g.data.data[ci];
+                            const istd = op.inv_std[ci];
+                            if (op.training) {
+                                const scale_c = gc * istd / m_f;
+                                for (0..n) |ni| for (0..h) |hi| for (0..w) |wi| {
+                                    const dy = node.grad.get4(ni, ci, hi, wi);
+                                    const xh = op.x_hat.get4(ni, ci, hi, wi);
+                                    x.grad.at4(ni, ci, hi, wi).* += scale_c * (m_f * dy - sum_dy - xh * sum_dy_xh);
+                                };
+                            } else {
+                                for (0..n) |ni| for (0..h) |hi| for (0..w) |wi| {
+                                    x.grad.at4(ni, ci, hi, wi).* += node.grad.get4(ni, ci, hi, wi) * gc * istd;
+                                };
+                            }
+                        }
+                    }
+                },
+                .embedding => |op| {
+                    const table = nodes[op.table];
+                    if (table.requires_grad) {
+                        for (op.ids, 0..) |tok, i| ops.axpy(f32, 1.0, node.grad.rowSlice(i), table.grad.rowSlice(tok));
+                    }
+                },
+                .conv2d => |op| {
+                    const x = nodes[op.x];
+                    const w = nodes[op.weight];
+                    const n = x.data.shape[0];
+                    const c_in = x.data.shape[1];
+                    const h = x.data.shape[2];
+                    const w_in = x.data.shape[3];
+                    const c_out = w.data.shape[0];
+                    const out_h = node.data.shape[2];
+                    const out_w = node.data.shape[3];
+                    const spatial = out_h * out_w;
+                    const col_k = c_in * op.kh * op.kw;
+
+                    const dout_2d = Mat.alloc(self.arena.allocator(), &.{ n * spatial, c_out }) catch unreachable;
+                    for (0..n) |ni| for (0..out_h) |oh| for (0..out_w) |ow| {
+                        const dst = dout_2d.rowSlice(ni * spatial + oh * out_w + ow);
+                        for (0..c_out) |co| dst[co] = node.grad.get4(ni, co, oh, ow);
+                    };
+
+                    if (op.bias) |bid| {
+                        const b = nodes[bid];
+                        if (b.requires_grad) for (0..n * spatial) |r| ops.axpy(f32, 1.0, dout_2d.rowSlice(r), b.grad.data);
+                    }
+                    if (w.requires_grad) {
+                        self.dispatchGemm(w.grad.reshape(&.{ c_out, col_k }), dout_2d.transpose2d(), op.cols, true);
+                    }
+                    if (x.requires_grad) {
+                        const dcols = Mat.alloc(self.arena.allocator(), &.{ n * spatial, col_k }) catch unreachable;
+                        self.dispatchGemm(dcols, dout_2d, w.data.reshape(&.{ c_out, col_k }), false);
+                        for (0..n) |ni| for (0..out_h) |oh| for (0..out_w) |ow| {
+                            const row = dcols.rowSlice(ni * spatial + oh * out_w + ow);
+                            var col_i: usize = 0;
+                            for (0..c_in) |ci| for (0..op.kh) |fh| {
+                                const ih_s: isize = @as(isize, @intCast(oh * op.stride + fh)) - @as(isize, @intCast(op.padding));
+                                for (0..op.kw) |fw| {
+                                    const iw_s: isize = @as(isize, @intCast(ow * op.stride + fw)) - @as(isize, @intCast(op.padding));
+                                    if (ih_s >= 0 and ih_s < @as(isize, @intCast(h)) and iw_s >= 0 and iw_s < @as(isize, @intCast(w_in))) {
+                                        x.grad.at4(ni, ci, @intCast(ih_s), @intCast(iw_s)).* += row[col_i];
+                                    }
+                                    col_i += 1;
+                                }
+                            };
+                        };
+                    }
+                },
+                .conv_transpose2d => |op| {
+                    const x = nodes[op.x];
+                    const w = nodes[op.weight];
+                    const n = x.data.shape[0];
+                    const c_in = x.data.shape[1];
+                    const h = x.data.shape[2];
+                    const w_in = x.data.shape[3];
+                    const c_out = w.data.shape[1];
+                    const out_h = node.data.shape[2];
+                    const out_w = node.data.shape[3];
+
+                    if (op.bias) |bid| {
+                        const b = nodes[bid];
+                        if (b.requires_grad) {
+                            for (0..n) |ni| for (0..c_out) |co| for (0..out_h) |oh| for (0..out_w) |ow| {
+                                b.grad.data[co] += node.grad.get4(ni, co, oh, ow);
+                            };
+                        }
+                    }
+                    for (0..n) |ni| for (0..c_in) |ci| for (0..h) |ih| for (0..w_in) |iw| {
+                        const xv = x.data.get4(ni, ci, ih, iw);
+                        var dx_acc: f32 = 0;
+                        for (0..c_out) |co| for (0..op.kh) |fh| {
+                            const oh_s: isize = @as(isize, @intCast(ih * op.stride + fh)) - @as(isize, @intCast(op.padding));
+                            if (oh_s < 0 or oh_s >= @as(isize, @intCast(out_h))) continue;
+                            for (0..op.kw) |fw| {
+                                const ow_s: isize = @as(isize, @intCast(iw * op.stride + fw)) - @as(isize, @intCast(op.padding));
+                                if (ow_s < 0 or ow_s >= @as(isize, @intCast(out_w))) continue;
+                                const dy = node.grad.get4(ni, co, @intCast(oh_s), @intCast(ow_s));
+                                if (x.requires_grad) dx_acc += dy * w.data.get4(ci, co, fh, fw);
+                                if (w.requires_grad) w.grad.at4(ci, co, fh, fw).* += dy * xv;
+                            }
+                        };
+                        if (x.requires_grad) x.grad.at4(ni, ci, ih, iw).* += dx_acc;
+                    };
+                },
+                .max_pool2d => |op| {
+                    const x = nodes[op.x];
+                    if (x.requires_grad) {
+                        for (op.argmax, node.grad.data) |in_idx, go| x.grad.data[in_idx] += go;
+                    }
+                },
+                .avg_pool2d => |op| {
+                    const x = nodes[op.x];
+                    if (x.requires_grad) {
+                        const n = node.data.shape[0];
+                        const c = node.data.shape[1];
+                        const out_h = node.data.shape[2];
+                        const out_w = node.data.shape[3];
+                        const inv_area: f32 = 1.0 / @as(f32, @floatFromInt(op.kernel_size * op.kernel_size));
+                        for (0..n) |ni| for (0..c) |ci| for (0..out_h) |oh| for (0..out_w) |ow| {
+                            const g_val = node.grad.get4(ni, ci, oh, ow) * inv_area;
+                            for (0..op.kernel_size) |kh| for (0..op.kernel_size) |kw| {
+                                x.grad.at4(ni, ci, oh * op.stride + kh, ow * op.stride + kw).* += g_val;
+                            };
+                        };
+                    }
+                },
+                .sdpa => |op| {
+                    const q = nodes[op.q];
+                    const k = nodes[op.k];
+                    const v = nodes[op.v];
+                    const r = q.data.rank;
+                    const total_heads: usize = if (r == 3) q.data.shape[0] else q.data.shape[0] * q.data.shape[1];
+                    const seq = q.data.shape[r - 2];
+                    const dk = q.data.shape[r - 1];
+
+                    const dp_buf = Mat.alloc(self.arena.allocator(), &.{ seq, seq }) catch unreachable;
+                    const ds_buf = Mat.alloc(self.arena.allocator(), &.{ seq, seq }) catch unreachable;
+
+                    for (0..total_heads) |h| {
+                        const q_h = Mat.fromSlice(&.{ seq, dk }, q.data.data[h * seq * dk .. (h + 1) * seq * dk]);
+                        const k_h = Mat.fromSlice(&.{ seq, dk }, k.data.data[h * seq * dk .. (h + 1) * seq * dk]);
+                        const v_h = Mat.fromSlice(&.{ seq, dk }, v.data.data[h * seq * dk .. (h + 1) * seq * dk]);
+                        const p_h = Mat.fromSlice(&.{ seq, seq }, op.probs.data[h * seq * seq .. (h + 1) * seq * seq]);
+                        const do_h = Mat.fromSlice(&.{ seq, dk }, node.grad.data[h * seq * dk .. (h + 1) * seq * dk]);
+
+                        if (v.requires_grad) {
+                            const dv_h = Mat.fromSlice(&.{ seq, dk }, v.grad.data[h * seq * dk .. (h + 1) * seq * dk]);
+                            self.dispatchGemm(dv_h, p_h.transpose2d(), do_h, true);
+                        }
+                        if (q.requires_grad or k.requires_grad) {
+                            self.dispatchGemm(dp_buf, do_h, v_h.transpose2d(), false);
+                            for (0..seq) |i| {
+                                const pr = p_h.rowSlice(i);
+                                const dpr = dp_buf.rowSlice(i);
+                                const dsr = ds_buf.rowSlice(i);
+                                const d_dot = ops.dot(f32, pr, dpr);
+                                for (0..seq) |j| dsr[j] = op.scale_val * pr[j] * (dpr[j] - d_dot);
+                            }
+                            if (q.requires_grad) {
+                                const dq_h = Mat.fromSlice(&.{ seq, dk }, q.grad.data[h * seq * dk .. (h + 1) * seq * dk]);
+                                self.dispatchGemm(dq_h, ds_buf, k_h, true);
+                            }
+                            if (k.requires_grad) {
+                                const dk_h = Mat.fromSlice(&.{ seq, dk }, k.grad.data[h * seq * dk .. (h + 1) * seq * dk]);
+                                self.dispatchGemm(dk_h, ds_buf.transpose2d(), q_h, true);
+                            }
+                        }
+                    }
+                },
+                .mse_loss => |op| {
+                    const pred = nodes[op.pred];
+                    if (pred.requires_grad) {
+                        const s = node.grad.data[0] * (2.0 / @as(f32, @floatFromInt(pred.data.numel())));
+                        for (pred.grad.data, pred.data.data, op.target.data) |*gp, pv, tv| gp.* += s * (pv - tv);
+                    }
+                },
+                .huber_loss => |op| {
+                    const pred = nodes[op.pred];
+                    if (pred.requires_grad) {
+                        const s = node.grad.data[0] / @as(f32, @floatFromInt(pred.data.numel()));
+                        for (pred.grad.data, pred.data.data, op.target.data) |*gp, pv, tv| {
+                            const diff = pv - tv;
+                            const d = if (@abs(diff) <= op.delta) diff else op.delta * std.math.sign(diff);
+                            gp.* += s * d;
+                        }
+                    }
+                },
+                .bce_with_logits => |op| {
+                    const logits = nodes[op.logits];
+                    if (logits.requires_grad) {
+                        const s = node.grad.data[0] / @as(f32, @floatFromInt(logits.data.numel()));
+                        for (logits.grad.data, logits.data.data, op.target.data) |*gl, z, y| {
+                            gl.* += s * ((1.0 / (1.0 + @exp(-z))) - y);
+                        }
+                    }
+                },
+                .cross_entropy => |op| {
+                    const logits = nodes[op.logits];
+                    if (logits.requires_grad) {
+                        const batch = logits.data.rows();
+                        const s = node.grad.data[0] / @as(f32, @floatFromInt(batch));
+                        for (0..batch) |i| {
+                            const g_row = logits.grad.rowSlice(i);
+                            ops.axpy(f32, s, op.probs.rowSlice(i), g_row);
+                            g_row[op.labels[i]] -= s;
+                        }
+                    }
+                },
+            }
+        }
+    }
+};
+
+pub const Graph = Tape;
+
+test "fluent Tape/Var API + BatchNorm2d + ConvTranspose2d + Broadcast + 4D SDPA numerical gradients" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 13 });
+    defer ctx.destroy();
+    const eps: f32 = 1e-3;
+    const rng = ctx.rng();
+
+    // 1) BatchNorm2d finite-difference gradient check
+    {
+        var x_p = try Param.init(ctx, &.{ 2, 2, 2, 2 });
+        defer x_p.deinit();
+        var gm = try Param.init(ctx, &.{2});
+        defer gm.deinit();
+        var bt = try Param.init(ctx, &.{2});
+        defer bt.deinit();
+        for (x_p.data.data) |*v| v.* = rng.float(f32) - 0.5;
+        @memcpy(gm.data.data, &[_]f32{ 1.2, 0.8 });
+        @memcpy(bt.data.data, &[_]f32{ 0.1, -0.2 });
+
+        var rm = [_]f32{ 0, 0 };
+        var rv = [_]f32{ 1, 1 };
+        var tgt_buf: [16]f32 = undefined;
+        for (&tgt_buf) |*v| v.* = rng.float(f32) - 0.5;
+        const tgt = Mat.fromSlice(&.{ 2, 2, 2, 2 }, &tgt_buf);
+
+        var tape = Tape.init(ctx);
+        defer tape.deinit();
+
+        const loss = tape.wrap(tape.batchNorm2d(try tape.paramNode(&x_p), try tape.paramNode(&gm), try tape.paramNode(&bt), &rm, &rv, 1e-5, 0.1, true)).mseLoss(tgt);
+        try tape.backward(loss);
+
+        for (0..6) |i| {
+            const orig = x_p.data.data[i];
+            var rm_tmp = [_]f32{ 0, 0 };
+            var rv_tmp = [_]f32{ 1, 1 };
+            x_p.data.data[i] = orig + eps;
+            tape.reset();
+            const lp = try tape.wrap(tape.batchNorm2d(try tape.paramNode(&x_p), try tape.paramNode(&gm), try tape.paramNode(&bt), &rm_tmp, &rv_tmp, 1e-5, 0.1, true)).mseLoss(tgt).item();
+            x_p.data.data[i] = orig - eps;
+            tape.reset();
+            const lm = try tape.wrap(tape.batchNorm2d(try tape.paramNode(&x_p), try tape.paramNode(&gm), try tape.paramNode(&bt), &rm_tmp, &rv_tmp, 1e-5, 0.1, true)).mseLoss(tgt).item();
+            x_p.data.data[i] = orig;
+            try std.testing.expectApproxEqAbs((lp - lm) / (2 * eps), x_p.grad.data[i], 2e-3);
+        }
+    }
+
+    // 2) Broadcast add/mul + Permute + 4D Batched SDPA gradient check
+    {
+        var q_p = try Param.init(ctx, &.{ 2, 3, 2, 4 }); // [B=2, T=3, H=2, D=4]
+        defer q_p.deinit();
+        var bias_p = try Param.init(ctx, &.{ 1, 1, 2, 4 }); // Broadcast over B and T!
+        defer bias_p.deinit();
+        for (q_p.data.data) |*v| v.* = rng.float(f32) - 0.5;
+        for (bias_p.data.data) |*v| v.* = rng.float(f32) - 0.5;
+
+        var tgt_buf: [2 * 2 * 3 * 4]f32 = undefined;
+        for (&tgt_buf) |*v| v.* = rng.float(f32) - 0.5;
+        const tgt = Mat.fromSlice(&.{ 2, 2, 3, 4 }, &tgt_buf);
+
+        var tape = Tape.init(ctx);
+        defer tape.deinit();
+
+        const run = struct {
+            fn f(t: *Tape, qp: *Param, bp: *Param, tgt_m: Mat) Var {
+                const q = t.param(qp).add(t.param(bp)).permute(&.{ 0, 2, 1, 3 });
+                return q.sdpa(q, q, true).mseLoss(tgt_m);
+            }
+        }.f;
+
+        const loss = run(&tape, &q_p, &bias_p, tgt);
+        try loss.backward();
+
+        for (0..bias_p.data.data.len) |i| {
+            const orig = bias_p.data.data[i];
+            bias_p.data.data[i] = orig + eps;
+            tape.reset();
+            const lp = try run(&tape, &q_p, &bias_p, tgt).item();
+            bias_p.data.data[i] = orig - eps;
+            tape.reset();
+            const lm = try run(&tape, &q_p, &bias_p, tgt).item();
+            bias_p.data.data[i] = orig;
+            try std.testing.expectApproxEqAbs((lp - lm) / (2 * eps), bias_p.grad.data[i], 3e-3);
+        }
+    }
+
+    // 3) ConvTranspose2d gradient check
+    {
+        var x_p = try Param.init(ctx, &.{ 1, 2, 2, 2 });
+        defer x_p.deinit();
+        var w_p = try Param.init(ctx, &.{ 2, 1, 2, 2 });
+        defer w_p.deinit();
+        for (x_p.data.data) |*v| v.* = rng.float(f32) - 0.5;
+        for (w_p.data.data) |*v| v.* = rng.float(f32) - 0.5;
+        var tgt_buf = [_]f32{ 0.1, -0.2, 0.3, 0.4, -0.1, 0.2, -0.3, 0.5, 0.2, 0.1, -0.4, 0.3, 0.0, 0.2, -0.1, 0.4 };
+        const tgt = Mat.fromSlice(&.{ 1, 1, 4, 4 }, &tgt_buf);
+
+        var tape = Tape.init(ctx);
+        defer tape.deinit();
+
+        const loss = tape.wrap(tape.convTranspose2d(try tape.paramNode(&x_p), try tape.paramNode(&w_p), null, 2, 0)).mseLoss(tgt);
+        try tape.backward(loss);
+
+        for (0..w_p.data.data.len) |i| {
+            const orig = w_p.data.data[i];
+            w_p.data.data[i] = orig + eps;
+            tape.reset();
+            const lp = try tape.wrap(tape.convTranspose2d(try tape.paramNode(&x_p), try tape.paramNode(&w_p), null, 2, 0)).mseLoss(tgt).item();
+            w_p.data.data[i] = orig - eps;
+            tape.reset();
+            const lm = try tape.wrap(tape.convTranspose2d(try tape.paramNode(&x_p), try tape.paramNode(&w_p), null, 2, 0)).mseLoss(tgt).item();
+            w_p.data.data[i] = orig;
+            try std.testing.expectApproxEqAbs((lp - lm) / (2 * eps), w_p.grad.data[i], 2e-3);
+        }
+    }
+}

@@ -1,0 +1,616 @@
+const std = @import("std");
+const ag = @import("autograd.zig");
+const Mat = @import("../core/tensor.zig").Tensor(f32);
+const Context = @import("../context.zig").Context;
+
+pub const InitKind = enum {
+    xavier_uniform,
+    he_uniform,
+    normal_small,
+    zeros,
+};
+
+fn initWeights(data: []f32, fan_in: usize, fan_out: usize, kind: InitKind, rng: std.Random) void {
+    const fin: f32 = @floatFromInt(fan_in);
+    const fout: f32 = @floatFromInt(fan_out);
+    switch (kind) {
+        .xavier_uniform => {
+            const lim = @sqrt(6.0 / (fin + fout));
+            for (data) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * lim;
+        },
+        .he_uniform => {
+            const lim = @sqrt(6.0 / fin);
+            for (data) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * lim;
+        },
+        .normal_small => {
+            for (data) |*v| v.* = rng.floatNorm(f32) * 0.02;
+        },
+        .zeros => @memset(data, 0),
+    }
+}
+
+/// Fully-connected linear layer (`y = x @ W + b`).
+/// Supports both 2D `[N, D_in]` AND batched 3D `[B, T, D_in]` inputs seamlessly.
+pub const Linear = struct {
+    pub const Options = struct {
+        init: InitKind = .he_uniform,
+    };
+
+    w: ag.Param,
+    b: ag.Param,
+
+    pub fn init(ctx: *Context, in_features: usize, out_features: usize, opts: Options) !Linear {
+        var w = try ag.Param.init(ctx, &.{ in_features, out_features });
+        errdefer w.deinit();
+        const b = try ag.Param.init(ctx, &.{out_features});
+        b.data.fill(0);
+        initWeights(w.data.data, in_features, out_features, opts.init, ctx.rng());
+        return .{ .w = w, .b = b };
+    }
+
+    pub fn deinit(self: *Linear) void {
+        self.w.deinit();
+        self.b.deinit();
+    }
+
+    pub fn forward(self: *Linear, x: ag.Var) ag.Var {
+        const g = x.g;
+        if (g.err != null) return x;
+        const t = x.value(); // Copy metadata by value so g.nodes reallocation cannot invalidate it
+        const rank = t.rank;
+        var out_shape = t.shape;
+        const in_dim = out_shape[rank - 1];
+        const out_dim = self.b.data.shape[0];
+        if (rank == 2) {
+            return x.matmul(g.param(&self.w)).addBias(g.param(&self.b));
+        }
+        const m = t.numel() / in_dim;
+        const y2d = x.reshape(&.{ m, in_dim }).matmul(g.param(&self.w)).addBias(g.param(&self.b));
+        out_shape[rank - 1] = out_dim;
+        return y2d.reshape(out_shape[0..rank]);
+    }
+
+    pub fn call(self: *Linear, x: ag.Var) ag.Var {
+        return self.forward(x);
+    }
+
+    pub fn params(self: *Linear) [2]*ag.Param {
+        return .{ &self.w, &self.b };
+    }
+};
+
+/// 2D Convolution layer (`[N, C_in, H, W]` -> `[N, C_out, out_h, out_w]`).
+pub const Conv2d = struct {
+    pub const Options = struct {
+        stride: usize = 1,
+        padding: usize = 0,
+        init: InitKind = .he_uniform,
+    };
+
+    w: ag.Param,
+    b: ag.Param,
+    stride: usize,
+    padding: usize,
+
+    pub fn init(ctx: *Context, in_ch: usize, out_ch: usize, kernel_size: usize, opts: Options) !Conv2d {
+        var w = try ag.Param.init(ctx, &.{ out_ch, in_ch, kernel_size, kernel_size });
+        errdefer w.deinit();
+        const b = try ag.Param.init(ctx, &.{out_ch});
+        b.data.fill(0);
+        initWeights(w.data.data, in_ch * kernel_size * kernel_size, out_ch * kernel_size * kernel_size, opts.init, ctx.rng());
+        return .{ .w = w, .b = b, .stride = opts.stride, .padding = opts.padding };
+    }
+
+    pub fn deinit(self: *Conv2d) void {
+        self.w.deinit();
+        self.b.deinit();
+    }
+
+    pub fn forward(self: *Conv2d, x: ag.Var) ag.Var {
+        const g = x.g;
+        const wid = g.param(&self.w);
+        const bid = g.param(&self.b);
+        return g.wrap(g.conv2d(x.id, wid.id, bid.id, self.stride, self.padding));
+    }
+
+    pub fn call(self: *Conv2d, x: ag.Var) ag.Var {
+        return self.forward(x);
+    }
+
+    pub fn params(self: *Conv2d) [2]*ag.Param {
+        return .{ &self.w, &self.b };
+    }
+};
+
+/// 2D Transposed Convolution layer (upsampling / decoder CNNs).
+pub const ConvTranspose2d = struct {
+    pub const Options = struct {
+        stride: usize = 1,
+        padding: usize = 0,
+        init: InitKind = .he_uniform,
+    };
+
+    w: ag.Param,
+    b: ag.Param,
+    stride: usize,
+    padding: usize,
+
+    pub fn init(ctx: *Context, in_ch: usize, out_ch: usize, kernel_size: usize, opts: Options) !ConvTranspose2d {
+        var w = try ag.Param.init(ctx, &.{ in_ch, out_ch, kernel_size, kernel_size });
+        errdefer w.deinit();
+        const b = try ag.Param.init(ctx, &.{out_ch});
+        b.data.fill(0);
+        initWeights(w.data.data, in_ch * kernel_size * kernel_size, out_ch * kernel_size * kernel_size, opts.init, ctx.rng());
+        return .{ .w = w, .b = b, .stride = opts.stride, .padding = opts.padding };
+    }
+
+    pub fn deinit(self: *ConvTranspose2d) void {
+        self.w.deinit();
+        self.b.deinit();
+    }
+
+    pub fn forward(self: *ConvTranspose2d, x: ag.Var) ag.Var {
+        const g = x.g;
+        const wid = g.param(&self.w);
+        const bid = g.param(&self.b);
+        return g.wrap(g.convTranspose2d(x.id, wid.id, bid.id, self.stride, self.padding));
+    }
+
+    pub fn call(self: *ConvTranspose2d, x: ag.Var) ag.Var {
+        return self.forward(x);
+    }
+};
+
+/// 2D Batch Normalization with running mean/variance and `training` toggle (works with `nn.train`/`nn.eval`).
+pub const BatchNorm2d = struct {
+    pub const Options = struct {
+        eps: f32 = 1e-5,
+        momentum: f32 = 0.1,
+    };
+
+    allocator: std.mem.Allocator,
+    gamma: ag.Param,
+    beta: ag.Param,
+    running_mean: []f32,
+    running_var: []f32,
+    eps: f32,
+    momentum: f32,
+    training: bool = true,
+
+    pub fn init(ctx: *Context, num_channels: usize, opts: Options) !BatchNorm2d {
+        var gamma = try ag.Param.init(ctx, &.{num_channels});
+        errdefer gamma.deinit();
+        var beta = try ag.Param.init(ctx, &.{num_channels});
+        errdefer beta.deinit();
+        const rm = try ctx.allocator.alloc(f32, num_channels);
+        errdefer ctx.allocator.free(rm);
+        const rv = try ctx.allocator.alloc(f32, num_channels);
+
+        gamma.data.fill(1.0);
+        beta.data.fill(0.0);
+        @memset(rm, 0.0);
+        @memset(rv, 1.0);
+
+        return .{
+            .allocator = ctx.allocator,
+            .gamma = gamma,
+            .beta = beta,
+            .running_mean = rm,
+            .running_var = rv,
+            .eps = opts.eps,
+            .momentum = opts.momentum,
+        };
+    }
+
+    pub fn deinit(self: *BatchNorm2d) void {
+        self.gamma.deinit();
+        self.beta.deinit();
+        self.allocator.free(self.running_mean);
+        self.allocator.free(self.running_var);
+    }
+
+    pub fn forward(self: *BatchNorm2d, x: ag.Var) ag.Var {
+        const g = x.g;
+        const gid = g.param(&self.gamma);
+        const bid = g.param(&self.beta);
+        return g.wrap(g.batchNorm2d(x.id, gid.id, bid.id, self.running_mean, self.running_var, self.eps, self.momentum, self.training));
+    }
+
+    pub fn call(self: *BatchNorm2d, x: ag.Var) ag.Var {
+        return self.forward(x);
+    }
+};
+
+/// Learnable LayerNorm over the last dimension of 2D `[N, D]` or 3D `[B, T, D]`.
+pub const LayerNorm = struct {
+    pub const Options = struct {
+        eps: f32 = 1e-5,
+    };
+
+    gamma: ag.Param,
+    beta: ag.Param,
+    eps: f32,
+
+    pub fn init(ctx: *Context, dim: usize, opts: Options) !LayerNorm {
+        var gamma = try ag.Param.init(ctx, &.{dim});
+        errdefer gamma.deinit();
+        const beta = try ag.Param.init(ctx, &.{dim});
+        gamma.data.fill(1.0);
+        beta.data.fill(0.0);
+        return .{ .gamma = gamma, .beta = beta, .eps = opts.eps };
+    }
+
+    pub fn deinit(self: *LayerNorm) void {
+        self.gamma.deinit();
+        self.beta.deinit();
+    }
+
+    pub fn forward(self: *LayerNorm, x: ag.Var) ag.Var {
+        const g = x.g;
+        if (g.err != null) return x;
+        const t = x.value();
+        const rank = t.rank;
+        const orig_shape = t.shape;
+        const gid = g.param(&self.gamma);
+        const bid = g.param(&self.beta);
+        if (rank == 2) return g.wrap(g.layerNorm(x.id, gid.id, bid.id, self.eps));
+        const last = orig_shape[rank - 1];
+        const m = t.numel() / last;
+        const y2d = g.wrap(g.layerNorm(x.reshape(&.{ m, last }).id, gid.id, bid.id, self.eps));
+        return y2d.reshape(orig_shape[0..rank]);
+    }
+
+    pub fn call(self: *LayerNorm, x: ag.Var) ag.Var {
+        return self.forward(x);
+    }
+
+    pub fn params(self: *LayerNorm) [2]*ag.Param {
+        return .{ &self.gamma, &self.beta };
+    }
+};
+
+/// Learnable RMSNorm (LLaMA-style) over the last dimension of 2D `[N, D]` or 3D `[B, T, D]`.
+pub const RMSNorm = struct {
+    pub const Options = struct {
+        eps: f32 = 1e-5,
+    };
+
+    gamma: ag.Param,
+    eps: f32,
+
+    pub fn init(ctx: *Context, dim: usize, opts: Options) !RMSNorm {
+        const gamma = try ag.Param.init(ctx, &.{dim});
+        gamma.data.fill(1.0);
+        return .{ .gamma = gamma, .eps = opts.eps };
+    }
+
+    pub fn deinit(self: *RMSNorm) void {
+        self.gamma.deinit();
+    }
+
+    pub fn forward(self: *RMSNorm, x: ag.Var) ag.Var {
+        const g = x.g;
+        if (g.err != null) return x;
+        const t = x.value();
+        const rank = t.rank;
+        const orig_shape = t.shape;
+        const gid = g.param(&self.gamma);
+        if (rank == 2) return g.wrap(g.rmsNorm(x.id, gid.id, self.eps));
+        const last = orig_shape[rank - 1];
+        const m = t.numel() / last;
+        const y2d = g.wrap(g.rmsNorm(x.reshape(&.{ m, last }).id, gid.id, self.eps));
+        return y2d.reshape(orig_shape[0..rank]);
+    }
+
+    pub fn call(self: *RMSNorm, x: ag.Var) ag.Var {
+        return self.forward(x);
+    }
+
+    pub fn params(self: *RMSNorm) [1]*ag.Param {
+        return .{&self.gamma};
+    }
+};
+
+/// Token / positional embedding lookup table `[vocab_size, dim]`.
+/// Supports 1D `[T]` -> `[T, D]` or batched 2D `[B, T]` -> `[B, T, D]`.
+pub const Embedding = struct {
+    pub const Options = struct {
+        init: InitKind = .normal_small,
+    };
+
+    weight: ag.Param,
+
+    pub fn init(ctx: *Context, vocab_size: usize, dim: usize, opts: Options) !Embedding {
+        const w = try ag.Param.init(ctx, &.{ vocab_size, dim });
+        initWeights(w.data.data, vocab_size, dim, opts.init, ctx.rng());
+        return .{ .weight = w };
+    }
+
+    pub fn deinit(self: *Embedding) void {
+        self.weight.deinit();
+    }
+
+    pub fn forward(self: *Embedding, tape: *ag.Tape, ids: []const u32) ag.Var {
+        const wid = tape.param(&self.weight);
+        return tape.wrap(tape.embedding(wid.id, ids));
+    }
+
+    pub fn forwardBatched(self: *Embedding, tape: *ag.Tape, batch: usize, seq_len: usize, flat_ids: []const u32) ag.Var {
+        std.debug.assert(flat_ids.len == batch * seq_len);
+        return self.forward(tape, flat_ids).reshape(&.{ batch, seq_len, self.weight.data.cols() });
+    }
+
+    pub fn call(self: *Embedding, tape: *ag.Tape, ids: []const u32) ag.Var {
+        return self.forward(tape, ids);
+    }
+
+    pub fn callBatched(self: *Embedding, tape: *ag.Tape, batch: usize, seq_len: usize, flat_ids: []const u32) ag.Var {
+        return self.forwardBatched(tape, batch, seq_len, flat_ids);
+    }
+
+    pub fn params(self: *Embedding) [1]*ag.Param {
+        return .{&self.weight};
+    }
+};
+
+/// Stateful Dropout layer (toggled automatically by `nn.train` / `nn.eval`).
+pub const Dropout = struct {
+    p: f32 = 0.1,
+    training: bool = true,
+
+    pub fn init(p: f32) Dropout {
+        return .{ .p = p, .training = true };
+    }
+
+    pub fn forward(self: Dropout, x: ag.Var) ag.Var {
+        return x.dropout(self.p, self.training);
+    }
+
+    pub fn call(self: Dropout, x: ag.Var) ag.Var {
+        return self.forward(x);
+    }
+
+    pub fn callWithRng(self: Dropout, x: ag.Var, rng: std.Random) ag.Var {
+        return x.dropoutWithRng(self.p, self.training, rng);
+    }
+};
+
+/// True Multi-Head Self-Attention supporting both unbatched `[T, D]` AND batched `[B, T, D]` inputs
+/// using `[B, T, H, Dh] -> permute(0, 2, 1, 3) -> [B, H, T, Dh]` 4D SDPA.
+pub const MultiHeadAttention = struct {
+    pub const Options = struct {
+        causal: bool = false,
+    };
+
+    q_proj: Linear,
+    k_proj: Linear,
+    v_proj: Linear,
+    o_proj: Linear,
+    num_heads: usize,
+    head_dim: usize,
+    causal: bool,
+
+    pub fn init(ctx: *Context, embed_dim: usize, num_heads: usize, opts: Options) !MultiHeadAttention {
+        std.debug.assert(embed_dim % num_heads == 0);
+        var q = try Linear.init(ctx, embed_dim, embed_dim, .{ .init = .xavier_uniform });
+        errdefer q.deinit();
+        var k = try Linear.init(ctx, embed_dim, embed_dim, .{ .init = .xavier_uniform });
+        errdefer k.deinit();
+        var v = try Linear.init(ctx, embed_dim, embed_dim, .{ .init = .xavier_uniform });
+        errdefer v.deinit();
+        const o = try Linear.init(ctx, embed_dim, embed_dim, .{ .init = .xavier_uniform });
+        return .{
+            .q_proj = q,
+            .k_proj = k,
+            .v_proj = v,
+            .o_proj = o,
+            .num_heads = num_heads,
+            .head_dim = embed_dim / num_heads,
+            .causal = opts.causal,
+        };
+    }
+
+    pub fn deinit(self: *MultiHeadAttention) void {
+        self.q_proj.deinit();
+        self.k_proj.deinit();
+        self.v_proj.deinit();
+        self.o_proj.deinit();
+    }
+
+    pub fn forward(self: *MultiHeadAttention, x: ag.Var) ag.Var {
+        if (x.g.err != null) return x;
+        const t = x.value();
+        const rank = t.rank;
+        const s0 = t.shape[0];
+        const s1 = t.shape[1];
+        const embed = self.num_heads * self.head_dim;
+
+        if (rank == 2) {
+            const seq = s0;
+            const q = self.q_proj.forward(x).reshape(&.{ seq, self.num_heads, self.head_dim }).permute(&.{ 1, 0, 2 });
+            const k = self.k_proj.forward(x).reshape(&.{ seq, self.num_heads, self.head_dim }).permute(&.{ 1, 0, 2 });
+            const v = self.v_proj.forward(x).reshape(&.{ seq, self.num_heads, self.head_dim }).permute(&.{ 1, 0, 2 });
+            const attn = q.sdpa(k, v, self.causal).permute(&.{ 1, 0, 2 }).reshape(&.{ seq, embed });
+            return self.o_proj.forward(attn);
+        }
+
+        // Batched 3D: [B, T, D]
+        std.debug.assert(rank == 3);
+        const batch = s0;
+        const seq = s1;
+        const q = self.q_proj.forward(x).reshape(&.{ batch, seq, self.num_heads, self.head_dim }).permute(&.{ 0, 2, 1, 3 });
+        const k = self.k_proj.forward(x).reshape(&.{ batch, seq, self.num_heads, self.head_dim }).permute(&.{ 0, 2, 1, 3 });
+        const v = self.v_proj.forward(x).reshape(&.{ batch, seq, self.num_heads, self.head_dim }).permute(&.{ 0, 2, 1, 3 });
+        const attn = q.sdpa(k, v, self.causal).permute(&.{ 0, 2, 1, 3 }).reshape(&.{ batch, seq, embed });
+        return self.o_proj.forward(attn);
+    }
+
+    pub fn call(self: *MultiHeadAttention, x: ag.Var) ag.Var {
+        return self.forward(x);
+    }
+
+    pub fn params(self: *MultiHeadAttention) [8]*ag.Param {
+        return self.q_proj.params() ++ self.k_proj.params() ++ self.v_proj.params() ++ self.o_proj.params();
+    }
+};
+
+/// Complete Pre-Norm Transformer Block (`RMSNorm -> MultiHeadAttention + Res -> RMSNorm -> GELU FFN + Res`).
+/// Works seamlessly on both `[T, D]` and batched `[B, T, D]` tensors.
+pub const TransformerBlock = struct {
+    pub const Options = struct {
+        /// Hidden FFN dimension (`0` defaults to `4 * embed_dim`).
+        mlp_hidden: usize = 0,
+        causal: bool = false,
+        eps: f32 = 1e-5,
+    };
+
+    norm1: RMSNorm,
+    attn: MultiHeadAttention,
+    norm2: RMSNorm,
+    ff1: Linear,
+    ff2: Linear,
+
+    pub fn init(ctx: *Context, embed_dim: usize, num_heads: usize, opts: Options) !TransformerBlock {
+        const hidden = if (opts.mlp_hidden == 0) embed_dim * 4 else opts.mlp_hidden;
+        var norm1 = try RMSNorm.init(ctx, embed_dim, .{ .eps = opts.eps });
+        errdefer norm1.deinit();
+        var attn = try MultiHeadAttention.init(ctx, embed_dim, num_heads, .{ .causal = opts.causal });
+        errdefer attn.deinit();
+        var norm2 = try RMSNorm.init(ctx, embed_dim, .{ .eps = opts.eps });
+        errdefer norm2.deinit();
+        var ff1 = try Linear.init(ctx, embed_dim, hidden, .{ .init = .he_uniform });
+        errdefer ff1.deinit();
+        const ff2 = try Linear.init(ctx, hidden, embed_dim, .{ .init = .xavier_uniform });
+        return .{ .norm1 = norm1, .attn = attn, .norm2 = norm2, .ff1 = ff1, .ff2 = ff2 };
+    }
+
+    pub fn deinit(self: *TransformerBlock) void {
+        self.norm1.deinit();
+        self.attn.deinit();
+        self.norm2.deinit();
+        self.ff1.deinit();
+        self.ff2.deinit();
+    }
+
+    pub fn forward(self: *TransformerBlock, x: ag.Var) ag.Var {
+        const h1 = x.add(x.apply(&self.norm1).apply(&self.attn));
+        const mlp = h1.apply(&self.norm2).apply(&self.ff1).gelu().apply(&self.ff2);
+        return h1.add(mlp);
+    }
+
+    pub fn call(self: *TransformerBlock, x: ag.Var) ag.Var {
+        return self.forward(x);
+    }
+};
+
+/// Recurrent GRU Cell: `h_next = (1 - z) * n + z * h_prev`.
+pub const GRUCell = struct {
+    w_xr: Linear,
+    w_hr: Linear,
+    w_xz: Linear,
+    w_hz: Linear,
+    w_xn: Linear,
+    w_hn: Linear,
+
+    pub fn init(ctx: *Context, input_dim: usize, hidden_dim: usize) !GRUCell {
+        var w_xr = try Linear.init(ctx, input_dim, hidden_dim, .{ .init = .xavier_uniform });
+        errdefer w_xr.deinit();
+        var w_hr = try Linear.init(ctx, hidden_dim, hidden_dim, .{ .init = .xavier_uniform });
+        errdefer w_hr.deinit();
+        var w_xz = try Linear.init(ctx, input_dim, hidden_dim, .{ .init = .xavier_uniform });
+        errdefer w_xz.deinit();
+        var w_hz = try Linear.init(ctx, hidden_dim, hidden_dim, .{ .init = .xavier_uniform });
+        errdefer w_hz.deinit();
+        var w_xn = try Linear.init(ctx, input_dim, hidden_dim, .{ .init = .xavier_uniform });
+        errdefer w_xn.deinit();
+        const w_hn = try Linear.init(ctx, hidden_dim, hidden_dim, .{ .init = .xavier_uniform });
+        return .{ .w_xr = w_xr, .w_hr = w_hr, .w_xz = w_xz, .w_hz = w_hz, .w_xn = w_xn, .w_hn = w_hn };
+    }
+
+    pub fn deinit(self: *GRUCell) void {
+        self.w_xr.deinit();
+        self.w_hr.deinit();
+        self.w_xz.deinit();
+        self.w_hz.deinit();
+        self.w_xn.deinit();
+        self.w_hn.deinit();
+    }
+
+    pub fn step(self: *GRUCell, x: ag.Var, h_prev: ag.Var) ag.Var {
+        const r = self.w_xr.forward(x).add(self.w_hr.forward(h_prev)).sigmoid();
+        const z = self.w_xz.forward(x).add(self.w_hz.forward(h_prev)).sigmoid();
+        const n = self.w_xn.forward(x).add(r.mul(self.w_hn.forward(h_prev))).tanh();
+        // h_next = n + z * (h_prev - n) == (1 - z) * n + z * h_prev
+        return n.add(z.mul(h_prev.sub(n)));
+    }
+};
+
+test "Batched TransformerBlock and GRUCell forward + backward converge" {
+    const ctx = try Context.create(std.testing.allocator, .{ .threads = 1, .seed = 42 });
+    defer ctx.destroy();
+    const optim = @import("optim.zig");
+
+    // 1) Batched 3D TransformerBlock [B=2, T=4, D=8]
+    {
+        var blk = try TransformerBlock.init(ctx, 8, 2, .{ .mlp_hidden = 16, .causal = true });
+        defer blk.deinit();
+        var opt = try optim.AdamW.forModel(ctx, &blk, .{ .lr = 0.05 });
+        defer opt.deinit();
+
+        const x_t = try ctx.randUniform(&.{ 2, 4, 8 }, -1, 1);
+        defer ctx.freeTensor(x_t);
+        const y_t = try ctx.zeros(&.{ 2, 4, 8 });
+        defer ctx.freeTensor(y_t);
+
+        var tape = ag.Tape.init(ctx);
+        defer tape.deinit();
+
+        var first_loss: f32 = 0;
+        var last_loss: f32 = 0;
+        for (0..10) |step| {
+            tape.reset();
+            opt.zeroGrad();
+            const loss = tape.input(x_t).apply(&blk).mseLoss(y_t);
+            const val = try loss.item();
+            if (step == 0) first_loss = val;
+            last_loss = val;
+            try tape.backward(loss);
+            opt.step();
+        }
+        try std.testing.expect(last_loss < first_loss * 0.5);
+    }
+
+    // 2) GRUCell sequence step
+    {
+        var gru = try GRUCell.init(ctx, 4, 6);
+        defer gru.deinit();
+        var opt = try optim.AdamW.forModel(ctx, &gru, .{ .lr = 0.05 });
+        defer opt.deinit();
+
+        const x0 = try ctx.randUniform(&.{ 2, 4 }, -1, 1);
+        defer ctx.freeTensor(x0);
+        const h0 = try ctx.zeros(&.{ 2, 6 });
+        defer ctx.freeTensor(h0);
+        const tgt = try ctx.ones(&.{ 2, 6 });
+        defer ctx.freeTensor(tgt);
+
+        var tape = ag.Tape.init(ctx);
+        defer tape.deinit();
+
+        var l0: f32 = 0;
+        var l1: f32 = 0;
+        for (0..15) |s| {
+            tape.reset();
+            opt.zeroGrad();
+            const h1 = gru.step(tape.input(x0), tape.input(h0));
+            const h2 = gru.step(tape.input(x0), h1);
+            const loss = h2.mseLoss(tgt);
+            const val = try loss.item();
+            if (s == 0) l0 = val;
+            l1 = val;
+            try loss.backward();
+            opt.step();
+        }
+        try std.testing.expect(l1 < l0 * 0.5);
+    }
+}
